@@ -1,0 +1,236 @@
+//! The Bot API as the rest of the core sees it: one trait for the requests,
+//! the reply envelope, and the multipart body of a file upload.
+//!
+//! The component shim implements [`BotApi`] over `wasi:http` with the token
+//! in hand; tests implement it with a script. Nothing here holds the token or
+//! a URL, so no error built here can leak either.
+
+use std::fmt::Write as _;
+
+use serde_json::Value;
+
+/// What Telegram answered: the HTTP status and the JSON envelope, or `Null`
+/// when the body was not JSON.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiReply {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl ApiReply {
+    /// A 2xx status. The built-in channel judges a send by this alone.
+    pub fn accepted(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// A 2xx status and `ok: true` in the envelope.
+    pub fn ok(&self) -> bool {
+        self.accepted() && self.body.get("ok").and_then(Value::as_bool) == Some(true)
+    }
+
+    pub fn result(&self) -> Option<&Value> {
+        self.body.get("result")
+    }
+
+    /// Telegram's `error_code`, or the HTTP status when the envelope has none.
+    pub fn error_code(&self) -> i64 {
+        self.body
+            .get("error_code")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::from(self.status))
+    }
+
+    /// Telegram's `description`, bounded and with control characters removed.
+    pub fn description(&self) -> String {
+        let text = self
+            .body
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("no description");
+        text.chars()
+            .filter(|ch| !ch.is_control())
+            .take(200)
+            .collect()
+    }
+
+    /// The wait Telegram asks for on a flood limit: `parameters.retry_after`,
+    /// or one second when a 429 names none. `None` for any other answer.
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        if self.status != 429 && self.error_code() != 429 {
+            return None;
+        }
+        Some(
+            self.body
+                .get("parameters")
+                .and_then(|parameters| parameters.get("retry_after"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1),
+        )
+    }
+
+    /// Whether Telegram refused an edit because the text is already there.
+    pub fn not_modified(&self) -> bool {
+        self.body
+            .get("description")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains("message is not modified"))
+    }
+
+    /// The status and Telegram's reason, for an error returned to the host.
+    pub fn summary(&self) -> String {
+        format!("{}: {}", self.error_code(), self.description())
+    }
+}
+
+/// A file sent as one part of a multipart request.
+#[derive(Debug, Clone, Copy)]
+pub struct FilePart<'a> {
+    /// The form field: `photo`, `document`, `video`, `audio` or `voice`.
+    pub field: &'a str,
+    pub file_name: &'a str,
+    pub mime_type: Option<&'a str>,
+    pub data: &'a [u8],
+}
+
+/// What the core needs from outside, so its rules can be tested without a
+/// network or a real clock.
+pub trait BotApi {
+    /// Milliseconds on a monotonic clock.
+    fn now_ms(&self) -> u64;
+    fn sleep_ms(&mut self, ms: u64);
+    /// Call a Bot API method with a JSON body. `Err` is why no answer came,
+    /// as a short name with no URL in it.
+    fn call(&mut self, method: &str, body: &Value) -> Result<ApiReply, String>;
+    /// Call a Bot API method with form fields and one file.
+    fn upload(
+        &mut self,
+        method: &str,
+        fields: &[(&str, String)],
+        file: &FilePart<'_>,
+    ) -> Result<ApiReply, String>;
+    /// Fetch a file by the `file_path` that `getFile` returned, refusing more
+    /// than `max_bytes`.
+    fn download(&mut self, file_path: &str, max_bytes: u64) -> Result<Vec<u8>, String>;
+}
+
+/// Whether a request may still start: a call that began at `started_ms` must
+/// not begin another request after `budget_ms`, so it ends inside the host's
+/// deadline for one plugin call.
+pub fn within_budget(api: &impl BotApi, started_ms: u64, budget_ms: u64) -> bool {
+    api.now_ms().saturating_sub(started_ms) < budget_ms
+}
+
+// ── multipart/form-data ──────────────────────────────────────────────────────
+
+/// A boundary that does not occur in `data`. `seed` varies it between calls.
+pub fn pick_boundary(seed: u64, data: &[u8]) -> String {
+    let mut seed = seed;
+    loop {
+        let boundary = format!("zeroclaw-telegram-{seed:016x}");
+        if !contains(data, boundary.as_bytes()) {
+            return boundary;
+        }
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// A header value with the characters that would end it removed.
+fn header_safe(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_control() && *ch != '"' && *ch != '\\')
+        .collect()
+}
+
+/// The `Content-Type` header for a body built with `boundary`.
+pub fn multipart_content_type(boundary: &str) -> String {
+    format!("multipart/form-data; boundary={boundary}")
+}
+
+/// A `multipart/form-data` body: each text field, then the file.
+pub fn multipart_body(boundary: &str, fields: &[(&str, String)], file: &FilePart<'_>) -> Vec<u8> {
+    let mut body = Vec::with_capacity(file.data.len() + 512);
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n",
+                header_safe(name)
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    let file_name = match header_safe(file.file_name) {
+        name if name.is_empty() => "file".to_string(),
+        name => name,
+    };
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{file_name}\"\r\nContent-Type: {}\r\n\r\n",
+            header_safe(file.field),
+            header_safe(file.mime_type.unwrap_or("application/octet-stream")),
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(file.data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// An `http` or `https` URL split the way `wasi:http` takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpTarget {
+    pub https: bool,
+    pub authority: String,
+    /// The path and query, `/` when the URL has neither.
+    pub path_with_query: String,
+}
+
+/// Split an `http` or `https` URL for `wasi:http`. `None` for any other
+/// scheme, an empty host, or embedded credentials.
+pub fn split_http_url(url: &str) -> Option<HttpTarget> {
+    let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else {
+        (false, url.strip_prefix("http://")?)
+    };
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    if authority.is_empty() || authority.contains('@') || authority.contains('#') {
+        return None;
+    }
+    let path_with_query = match tail {
+        "" => "/".to_string(),
+        tail if tail.starts_with('?') => format!("/{tail}"),
+        tail => tail.to_string(),
+    };
+    Some(HttpTarget {
+        https,
+        authority: authority.to_string(),
+        path_with_query: path_with_query.split('#').next().unwrap_or("/").to_string(),
+    })
+}
+
+/// Percent-encode a `getFile` path for a URL, keeping `/` between segments.
+pub fn encode_file_path(file_path: &str) -> String {
+    let mut out = String::with_capacity(file_path.len());
+    for byte in file_path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}

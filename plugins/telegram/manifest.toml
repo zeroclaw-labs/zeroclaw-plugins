@@ -1,16 +1,17 @@
 name = "telegram"
-version = "0.4.1"
-description = "Telegram channel plugin for ZeroClaw: getUpdates long-poll + sendMessage over wasi:http."
+version = "0.5.0"
+description = "Telegram channel plugin for ZeroClaw: the Bot API over wasi:http, with formatted replies, files, typing, reactions, streamed drafts and tool approvals."
 author = "JordanTheJet"
 wasm_path = "telegram.wasm"
 capabilities = ["channel"]
 # Needs ZeroClaw v0.8.6 or later: it binds the plugin contract first released
 # in v0.8.6 (typed config through config.get, credentials through
-# secrets.get), and reads both when the host configures the instance.
+# secrets.get), and reads both inside each call that needs them.
 registry = true
 sender_match = "handle"
-# http_client: getUpdates long-poll and sendMessage against the Bot API (TLS
-#   is performed host-side).
+# http_client: the Bot API over wasi:http (TLS is performed host-side):
+#   getUpdates, sendMessage and the other methods the README lists, and file
+#   downloads from the same host.
 # config_read: the typed config below through config.get; bot_token is
 #   x-secret and reaches the plugin only through secrets.get.
 permissions = ["http_client", "config_read"]
@@ -21,7 +22,8 @@ provides = "telegram"
 
 # The hosts this plugin contacts. A declaration grants nothing: an operator
 # grants them with `zeroclaw plugin bind telegram --channel-alias <alias>
-# --egress declared`. api.telegram.org serves the Bot API.
+# --egress declared`. api.telegram.org serves the Bot API and the files
+# attached to messages.
 [egress]
 hosts = ["api.telegram.org"]
 
@@ -31,15 +33,70 @@ type = "object"
 required = ["bot_token"]
 additionalProperties = false
 
+# The token from @BotFather. It is sent to api_base_url in every request.
 [config_schema.properties.bot_token]
 type = "string"
 x-secret = true
 minLength = 1
+# The Bot API origin. It receives the bot token: point it only at a host you
+# trust, and grant that host.
 [config_schema.properties.api_base_url]
 type = "string"
+pattern = "^https?://"
+# Usernames or numeric ids this instance listens to, on top of the host's peer
+# groups. Unset: no plugin-level gate.
 [config_schema.properties.allowed_users]
 type = "array"
 [config_schema.properties.allowed_users.items]
 type = "string"
+# Unset: Markdown is converted to Telegram HTML. "plain": text as is. Any
+# other value is passed to Telegram as parse_mode.
 [config_schema.properties.parse_mode]
 type = "string"
+# In groups, deliver only messages that mention the bot or reply to it.
+[config_schema.properties.mention_only]
+type = "boolean"
+# The bot's username. Reported to the host as the bot's handle.
+[config_schema.properties.bot_username]
+type = "string"
+pattern = "^@?[A-Za-z0-9_]{3,64}$"
+# "partial" edits one draft message while the reply is written.
+[config_schema.properties.stream_mode]
+type = "string"
+enum = ["off", "partial"]
+[config_schema.properties.draft_update_interval_ms]
+type = "integer"
+minimum = 250
+maximum = 60000
+# Ask for tool approvals in the chat, with buttons.
+[config_schema.properties.approval_prompts]
+type = "boolean"
+# Keep this at least 6 s under the host's plugins.limits.call_timeout_ms.
+[config_schema.properties.approval_timeout_secs]
+type = "integer"
+minimum = 5
+maximum = 600
+# Usernames or numeric ids that may answer an approval prompt.
+[config_schema.properties.approvers]
+type = "array"
+[config_schema.properties.approvers.items]
+type = "string"
+[config_schema.properties.poll_interval_ms]
+type = "integer"
+minimum = 250
+maximum = 60000
+# Report a sender by "username" (the numeric id when there is none) or "id".
+[config_schema.properties.sender_identity]
+type = "string"
+enum = ["username", "id"]
+# Fetch photos, documents, voice notes and audio for the host's media
+# pipeline.
+[config_schema.properties.download_media]
+type = "boolean"
+[config_schema.properties.max_media_mb]
+type = "integer"
+minimum = 1
+maximum = 20
+# Register /new, /clear and /stop in the bot's command menu.
+[config_schema.properties.register_commands]
+type = "boolean"
