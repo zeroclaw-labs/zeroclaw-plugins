@@ -546,6 +546,18 @@ mod component {
         Ok(result)
     }
 
+    /// [`with_api`] for something the host asks the instance to do. The next
+    /// poll then waits a moment, so the calls of one turn run back to back.
+    fn outbound<R>(
+        work: impl FnOnce(&mut Instance, &TelegramConfig, &mut Telegram<'_>) -> R,
+    ) -> Result<R, String> {
+        with_api(CALL_LIMIT, |instance, cfg, api| {
+            let result = work(instance, cfg, api);
+            instance.session.poller.hold(now_ms());
+            result
+        })
+    }
+
     /// Ask Telegram whether it accepts the token. Used only before the first
     /// poll, which is when `zeroclaw channel doctor` asks about health.
     fn token_accepted() -> bool {
@@ -654,7 +666,7 @@ mod component {
                     data: file.data,
                 })
                 .collect();
-            with_api(CALL_LIMIT, |_, cfg, api| {
+            outbound(|_, cfg, api| {
                 outbound::deliver(
                     api,
                     cfg.text_style(),
@@ -677,7 +689,12 @@ mod component {
             }
             match with_api(CALL_LIMIT, |instance, cfg, api| {
                 instance.config_unavailable = false;
-                instance.session.next_message(api, cfg)
+                let message = instance.session.next_message(api, cfg);
+                if message.is_some() {
+                    // The host is about to react, show typing and reply.
+                    instance.session.poller.hold(now_ms());
+                }
+                message
             }) {
                 Ok(message) => message.map(to_wit),
                 Err(error) => {
@@ -756,9 +773,7 @@ mod component {
         }
 
         fn start_typing(recipient: String) -> Result<(), String> {
-            with_api(CALL_LIMIT, |_, _, api| {
-                outbound::start_typing(api, &recipient)
-            })?
+            outbound(|_, _, api| outbound::start_typing(api, &recipient))?
         }
 
         fn stop_typing(_recipient: String) -> Result<(), String> {
@@ -770,7 +785,7 @@ mod component {
         }
 
         fn send_draft(message: SendMessage) -> Result<Option<String>, String> {
-            with_api(CALL_LIMIT, |instance, _, api| {
+            outbound(|instance, _, api| {
                 outbound::send_draft(
                     api,
                     &mut instance.session.drafts,
@@ -781,7 +796,7 @@ mod component {
         }
 
         fn update_draft(recipient: String, message_id: String, text: String) -> Result<(), String> {
-            with_api(CALL_LIMIT, |instance, cfg, api| {
+            outbound(|instance, cfg, api| {
                 outbound::update_draft(
                     api,
                     &mut instance.session.drafts,
@@ -802,7 +817,7 @@ mod component {
             message_id: String,
             text: String,
         ) -> Result<(), String> {
-            with_api(CALL_LIMIT, |instance, cfg, api| {
+            outbound(|instance, cfg, api| {
                 outbound::finalize_draft(
                     api,
                     &mut instance.session.drafts,
@@ -815,7 +830,7 @@ mod component {
         }
 
         fn cancel_draft(recipient: String, message_id: String) -> Result<(), String> {
-            with_api(CALL_LIMIT, |instance, _, api| {
+            outbound(|instance, _, api| {
                 outbound::cancel_draft(api, &mut instance.session.drafts, &recipient, &message_id)
             })?
         }
@@ -833,9 +848,7 @@ mod component {
             message_id: String,
             emoji: String,
         ) -> Result<(), String> {
-            with_api(CALL_LIMIT, |_, _, api| {
-                outbound::add_reaction(api, &channel_id, &message_id, &emoji)
-            })?
+            outbound(|_, _, api| outbound::add_reaction(api, &channel_id, &message_id, &emoji))?
         }
 
         fn remove_reaction(
@@ -843,9 +856,7 @@ mod component {
             message_id: String,
             _emoji: String,
         ) -> Result<(), String> {
-            with_api(CALL_LIMIT, |_, _, api| {
-                outbound::remove_reaction(api, &channel_id, &message_id)
-            })?
+            outbound(|_, _, api| outbound::remove_reaction(api, &channel_id, &message_id))?
         }
 
         fn pin_message(_c: String, _m: String) -> Result<(), String> {
@@ -875,9 +886,12 @@ mod component {
             };
             let approval_id = format!("{:016x}", seed());
             let decision = with_api(limit, |instance, cfg, api| {
-                instance
-                    .session
-                    .request_approval(api, cfg, &recipient, &request, &approval_id)
+                let decision =
+                    instance
+                        .session
+                        .request_approval(api, cfg, &recipient, &request, &approval_id);
+                instance.session.poller.hold(now_ms());
+                decision
             })??;
             Ok(Some(match decision {
                 Decision::Approve => ApprovalResponse::Approve,

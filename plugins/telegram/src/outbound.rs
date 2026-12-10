@@ -7,7 +7,7 @@
 
 use serde_json::{json, Value};
 
-use crate::api::{within_budget, ApiReply, BotApi, FilePart};
+use crate::api::{call_retrying, upload_retrying, within_budget, ApiReply, BotApi, FilePart};
 use crate::format::{
     mark_chunk, markdown_to_html, parse_attachment_markers, parse_url_only_attachment,
     split_message, truncate_bytes, FileKind, UrlAttachment,
@@ -90,7 +90,8 @@ fn post<A: BotApi>(
 ) -> Result<Posted, String> {
     let mut retries = 0;
     loop {
-        let reply = api.call(method, body)?;
+        let reply = call_retrying(api, method, body)
+            .map_err(|error| format!("telegram {method} failed ({error})"))?;
         if reply.accepted() {
             return Ok(Posted::Sent);
         }
@@ -150,7 +151,9 @@ pub fn send_text<A: BotApi>(
         let mut refused = None;
         let mut sent = false;
         if let Some(body) = formatted {
-            match post(api, "sendMessage", &body, started_ms)? {
+            match post(api, "sendMessage", &body, started_ms)
+                .map_err(|error| format!("{error}{}", progress(index, total)))?
+            {
                 Posted::Sent => sent = true,
                 Posted::RateLimited(reply) => {
                     return Err(format!(
@@ -168,7 +171,9 @@ pub fn send_text<A: BotApi>(
                 "sendMessage",
                 &text_body(target, &marked, None),
                 started_ms,
-            )? {
+            )
+            .map_err(|error| format!("{error}{}", progress(index, total)))?
+            {
                 Posted::Sent => {}
                 Posted::RateLimited(reply) => {
                     return Err(format!(
@@ -209,9 +214,8 @@ fn send_url_attachment<A: BotApi>(
 ) -> Result<(), String> {
     let mut body = target.body();
     body[attachment.kind.field()] = json!(attachment.url);
-    let delivered = api
-        .call(attachment.kind.method(), &body)
-        .is_ok_and(|reply| reply.accepted());
+    let delivered =
+        call_retrying(api, attachment.kind.method(), &body).is_ok_and(|reply| reply.accepted());
     if delivered {
         return Ok(());
     }
@@ -239,8 +243,7 @@ fn send_file<A: BotApi>(api: &mut A, target: &Target<'_>, file: &Attachment) -> 
         mime_type: file.mime_type.as_deref(),
         data: &file.data,
     };
-    let reply = api
-        .upload(kind.method(), &fields, &part)
+    let reply = upload_retrying(api, kind.method(), &fields, &part)
         .map_err(|error| format!("telegram {} failed ({error})", kind.method()))?;
     if reply.accepted() {
         Ok(())
@@ -317,7 +320,8 @@ fn delete_message<A: BotApi>(
     target: &Target<'_>,
     message_id: i64,
 ) -> Result<ApiReply, String> {
-    api.call(
+    call_retrying(
+        api,
         "deleteMessage",
         &json!({ "chat_id": target.chat, "message_id": message_id }),
     )
@@ -336,10 +340,12 @@ pub fn send_draft<A: BotApi>(
     } else {
         content
     };
-    let reply = api.call(
+    let reply = call_retrying(
+        api,
         "sendMessage",
         &text_body(&target, truncate_bytes(text, MAX_MESSAGE_CHARS), None),
-    )?;
+    )
+    .map_err(|error| format!("telegram sendMessage (draft) failed ({error})"))?;
     if !reply.accepted() {
         return Err(format!(
             "telegram sendMessage (draft) failed ({})",
@@ -438,7 +444,7 @@ pub fn finalize_draft<A: BotApi>(
         if let Some(mode) = parse_mode {
             body["parse_mode"] = json!(mode);
         }
-        api.call("editMessageText", &body)
+        call_retrying(api, "editMessageText", &body)
             .is_ok_and(|reply| reply.ok() || reply.not_modified())
     };
     let formatted = match style {
@@ -495,12 +501,12 @@ fn set_reaction<A: BotApi>(
     reaction: Value,
 ) -> Result<(), String> {
     let target = Target::parse(channel_id)?;
-    let reply = api
-        .call(
-            "setMessageReaction",
-            &json!({ "chat_id": target.chat, "message_id": message_id, "reaction": reaction }),
-        )
-        .map_err(|error| format!("telegram setMessageReaction failed ({error})"))?;
+    let reply = call_retrying(
+        api,
+        "setMessageReaction",
+        &json!({ "chat_id": target.chat, "message_id": message_id, "reaction": reaction }),
+    )
+    .map_err(|error| format!("telegram setMessageReaction failed ({error})"))?;
     if reply.ok() {
         Ok(())
     } else {
@@ -549,7 +555,8 @@ pub fn remove_reaction<A: BotApi>(
 
 /// The commands the host handles on every channel.
 pub fn register_commands<A: BotApi>(api: &mut A) -> Result<(), String> {
-    let reply = api.call(
+    let reply = call_retrying(
+        api,
         "setMyCommands",
         &json!({ "commands": [
             { "command": "new", "description": "Start a new conversation session" },
@@ -566,7 +573,7 @@ pub fn register_commands<A: BotApi>(api: &mut A) -> Result<(), String> {
 
 /// Ask Telegram who the bot is. Returns its username.
 pub fn fetch_username<A: BotApi>(api: &mut A) -> Result<String, String> {
-    let reply = api.call("getMe", &json!({}))?;
+    let reply = call_retrying(api, "getMe", &json!({}))?;
     if !reply.ok() {
         return Err(reply.summary());
     }
@@ -600,8 +607,7 @@ pub fn fetch_media<A: BotApi>(
             max_bytes / (1024 * 1024)
         )));
     }
-    let reply = api
-        .call("getFile", &json!({ "file_id": media.file_id }))
+    let reply = call_retrying(api, "getFile", &json!({ "file_id": media.file_id }))
         .map_err(FetchError::Transient)?;
     let Some(file_path) = reply
         .result()

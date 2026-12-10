@@ -122,12 +122,20 @@ changing one of those, reload (`POST /admin/reload`) or restart the daemon.
 
 The host runs one call on an instance at a time, so a long poll would hold up
 every reply. The plugin asks Telegram with `getUpdates` and `timeout=0`
-instead: once every `poll_interval_ms` while idle, and again at once after a
-request that brought messages. A message therefore arrives within about a
-second of being sent.
+instead: `poll_interval_ms` after the last answer while idle, and again at
+once after a request that brought messages. Every request opens its own
+connection, which takes up to a second, so a message reaches the host within
+a second or two of being sent.
+
+A poll also keeps out of the way of a reply. After the host asks the plugin
+to send, edit, react or show typing, the next `getUpdates` waits 1.5 s, so the
+calls of one turn do not each queue behind a poll. A poll is never held back
+more than 5 s past the one before it.
 
 When `getUpdates` fails, the plugin logs the reason once, backs off, and logs
-once more when it works again:
+once more when it works again. A single failure from the last row of the
+table is the exception: it is tried again a second later without a log line
+or a change in health, and counts as an outage from the second in a row.
 
 | Telegram answers | The plugin |
 |---|---|
@@ -136,8 +144,9 @@ once more when it works again:
 | 429 | waits for the `retry_after` Telegram gives |
 | 5xx, a non-API answer, or no answer | retries after 1 s, doubling up to 60 s |
 
-`/health` reports the instance from the last `getUpdates`: `ok` while they
-succeed, `error` while they fail or config and the token cannot be read. The
+`/health` reports the instance from its `getUpdates` requests: `ok` while
+they succeed, `error` while a failure the plugin has logged is going on or
+config and the token cannot be read. The
 health check itself makes no request, except before the first poll, which is
 when `zeroclaw channel doctor` asks.
 
@@ -169,6 +178,12 @@ A 429 is waited out when Telegram asks for 10 s or less, and fails the send
 otherwise. No request of a call starts later than 20 s into it, so a call
 ends inside the host's 30 s deadline; a reply that runs out of time returns
 an error that says how many parts were delivered.
+
+A request that fails before it reaches Telegram (the name did not resolve,
+the connection was not made, or TLS did not complete) is sent once more after
+250 ms. A request that may have arrived is not repeated, because the message
+could then show twice. Either way the error names the method, and for a
+split reply how many parts were delivered.
 
 ### Files
 

@@ -27,6 +27,13 @@ pub const CONFLICT_RETRY_MS: u64 = 35_000;
 pub const MAX_RATE_LIMIT_WAIT_MS: u64 = 600_000;
 /// A last success older than this no longer counts as healthy.
 pub const HEALTH_STALE_MS: u64 = 90_000;
+/// After the host asks this instance for something, the next `getUpdates`
+/// waits this long, so the calls of one turn (the reaction, typing, the
+/// reply) do not each queue behind a poll.
+pub const OUTBOUND_HOLD_MS: u64 = 1_500;
+/// However busy the instance is, a poll is not held back longer than this
+/// after the one before it.
+pub const MAX_HOLD_MS: u64 = 5_000;
 
 /// Why polling is not working.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +62,13 @@ impl Trouble {
             Self::Rejected => "rejected",
             Self::Unreachable => "unreachable",
         }
+    }
+
+    /// A failure that often clears on the next request. One of these alone
+    /// is retried quietly: it is not reported and does not count against
+    /// health. A second in a row is.
+    pub fn is_transient(self) -> bool {
+        matches!(self, Self::Server | Self::Rejected | Self::Unreachable)
     }
 
     /// What the operator can do about it. Never includes a config value.
@@ -110,8 +124,15 @@ pub struct Poller {
     next_at_ms: u64,
     backoff_ms: u64,
     park_delay_ms: u64,
+    /// What the last request failed with, if it failed.
     trouble: Option<Trouble>,
+    /// Failures in a row.
+    failures: u32,
+    /// The failure the operator has been told about and not yet told is over.
+    reported: Option<Trouble>,
     last_ok_ms: Option<u64>,
+    /// When the last answer, good or bad, arrived.
+    last_request_ms: u64,
     answered: bool,
 }
 
@@ -123,7 +144,10 @@ impl Default for Poller {
             backoff_ms: BACKOFF_FLOOR_MS,
             park_delay_ms: PARK_FIRST_PROBE_MS,
             trouble: None,
+            failures: 0,
+            reported: None,
             last_ok_ms: None,
+            last_request_ms: 0,
             answered: false,
         }
     }
@@ -144,7 +168,7 @@ impl Poller {
         self.offset
     }
 
-    /// The current problem, if polling is failing.
+    /// What the last request failed with, if it failed.
     pub fn trouble(&self) -> Option<Trouble> {
         self.trouble
     }
@@ -161,10 +185,10 @@ impl Poller {
         })
     }
 
-    /// Record an answer. Returns the updates of a good answer and what to
-    /// log, if the state changed. `interval_ms` is the gap to the next
-    /// request while nothing is arriving; a batch that brought updates is
-    /// followed up at once.
+    /// Record an answer that arrived at `now_ms`. Returns the updates of a
+    /// good answer and what to log, if anything. `interval_ms` is the gap to
+    /// the next request while nothing is arriving; a batch that brought
+    /// updates is followed up at once.
     pub fn record<'a>(
         &mut self,
         now_ms: u64,
@@ -172,6 +196,7 @@ impl Poller {
         interval_ms: u64,
     ) -> (Vec<(i64, &'a Value)>, Option<Notice>) {
         self.answered = true;
+        self.last_request_ms = now_ms;
         let (trouble, code, detail, retry_after) = match answer {
             Ok(reply) if reply.ok() => {
                 let updates =
@@ -187,7 +212,12 @@ impl Poller {
                 self.last_ok_ms = Some(now_ms);
                 self.backoff_ms = BACKOFF_FLOOR_MS;
                 self.park_delay_ms = PARK_FIRST_PROBE_MS;
-                let notice = self.trouble.take().map(|after| Notice::Recovered { after });
+                self.trouble = None;
+                self.failures = 0;
+                let notice = self
+                    .reported
+                    .take()
+                    .map(|after| Notice::Recovered { after });
                 return (updates, notice);
             }
             Ok(reply) => {
@@ -221,27 +251,49 @@ impl Poller {
             }
         };
         self.next_at_ms = now_ms.saturating_add(delay_ms);
-        // One record when polling breaks or breaks differently, not one per
-        // attempt.
-        let changed = self.trouble != Some(trouble);
         self.trouble = Some(trouble);
-        let notice = changed.then_some(Notice::Failed {
-            trouble,
-            code,
-            detail,
-            retry_in_ms: delay_ms,
-        });
+        self.failures = self.failures.saturating_add(1);
+        // One record when polling breaks or breaks differently, not one per
+        // attempt, and none for a lone failure of the kind that clears on
+        // the next request.
+        let worth_reporting = !trouble.is_transient() || self.failures >= 2;
+        let notice = if worth_reporting && self.reported != Some(trouble) {
+            self.reported = Some(trouble);
+            Some(Notice::Failed {
+                trouble,
+                code,
+                detail,
+                retry_in_ms: delay_ms,
+            })
+        } else {
+            None
+        };
         (Vec::new(), notice)
     }
 
-    /// Health from what the last request showed.
+    /// Keep the next request clear of work the host has just asked this
+    /// instance for. The hold never pushes a poll further than
+    /// [`MAX_HOLD_MS`] past the previous one.
+    pub fn hold(&mut self, now_ms: u64) {
+        let until = now_ms
+            .saturating_add(OUTBOUND_HOLD_MS)
+            .min(self.last_request_ms.saturating_add(MAX_HOLD_MS));
+        self.next_at_ms = self.next_at_ms.max(until);
+    }
+
+    /// Health from what the requests have shown: healthy while the last
+    /// success is recent and no failure has been reported.
     pub fn health(&self, now_ms: u64) -> Health {
         if !self.answered {
             return Health::Unknown;
         }
-        match (self.trouble, self.last_ok_ms) {
-            (None, Some(last)) if now_ms.saturating_sub(last) < HEALTH_STALE_MS => Health::Healthy,
-            _ => Health::Unhealthy,
+        let recent = self
+            .last_ok_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < HEALTH_STALE_MS);
+        if recent && self.reported.is_none() {
+            Health::Healthy
+        } else {
+            Health::Unhealthy
         }
     }
 }

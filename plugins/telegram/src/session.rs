@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use serde_json::{json, Value};
 
-use crate::api::BotApi;
+use crate::api::{call_retrying, BotApi};
 use crate::approval::{
     check_chat, keyboard, may_decide, parse_callback_data, resolved_text, timed_out_text, Decision,
     Request, ALREADY_RESOLVED, NOT_ACCEPTED, UNKNOWN_ACTION,
@@ -182,6 +182,10 @@ impl Session {
             cfg.poll_interval_ms
         };
         let answer = api.call("getUpdates", &self.poller.request());
+        // The gap to the next request counts from when this answer arrived.
+        // Every request makes a new connection, which can take a second, so
+        // counting from the start would run the requests back to back.
+        let now = api.now_ms();
         let (updates, notice) = self.poller.record(now, &answer, interval_ms);
         self.events.extend(notice.map(Event::Poll));
         let answered = self.poller.trouble().is_none();
@@ -244,7 +248,7 @@ impl Session {
             if let Some(text) = text {
                 body["text"] = json!(text);
             }
-            let _ = api.call("answerCallbackQuery", &body);
+            let _ = call_retrying(api, "answerCallbackQuery", &body);
         };
         let Some((id, decision)) = parse_callback_data(&callback.data) else {
             answer(api, None);
@@ -268,7 +272,8 @@ impl Session {
         waiting.decision = Some(decision);
         answer(api, Some(decision.label()));
         if let Some(message_id) = callback.message_id {
-            let _ = api.call(
+            let _ = call_retrying(
+                api,
                 "editMessageText",
                 &json!({
                     "chat_id": waiting.chat_id,
@@ -315,13 +320,14 @@ impl Session {
         if let Some(thread) = target.thread {
             body["message_thread_id"] = json!(thread);
         }
-        let mut reply = api.call("sendMessage", &body)?;
+        let unsent = |error: String| format!("telegram sendMessage (approval) failed ({error})");
+        let mut reply = call_retrying(api, "sendMessage", &body).map_err(unsent)?;
         if !reply.accepted() {
             body["text"] = json!(request.plain());
             if let Some(fields) = body.as_object_mut() {
                 fields.remove("parse_mode");
             }
-            reply = api.call("sendMessage", &body)?;
+            reply = call_retrying(api, "sendMessage", &body).map_err(unsent)?;
             if !reply.accepted() {
                 return Err(format!(
                     "telegram sendMessage (approval) failed ({})",
@@ -352,7 +358,8 @@ impl Session {
             api.sleep_ms(APPROVAL_POLL_MS.min(timeout_ms - elapsed));
         }
         if let Some(message_id) = prompt_message_id {
-            let _ = api.call(
+            let _ = call_retrying(
+                api,
                 "editMessageText",
                 &json!({
                     "chat_id": chat_id,

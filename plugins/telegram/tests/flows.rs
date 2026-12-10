@@ -6,8 +6,8 @@ use std::collections::{HashMap, VecDeque};
 
 use serde_json::{json, Value};
 use telegram::api::{
-    encode_file_path, multipart_body, multipart_content_type, pick_boundary, split_http_url,
-    ApiReply, BotApi, FilePart,
+    encode_file_path, multipart_body, multipart_content_type, not_sent, pick_boundary,
+    split_http_url, ApiReply, BotApi, FilePart, RETRY_PAUSE_MS,
 };
 use telegram::approval::{Decision, Request};
 use telegram::outbound::{
@@ -16,7 +16,7 @@ use telegram::outbound::{
 };
 use telegram::poll::{
     Health, Notice, Poller, Trouble, BACKOFF_CEILING_MS, CONFLICT_RETRY_MS, HEALTH_STALE_MS,
-    PARK_FIRST_PROBE_MS, PARK_MAX_PROBE_MS,
+    MAX_HOLD_MS, OUTBOUND_HOLD_MS, PARK_FIRST_PROBE_MS, PARK_MAX_PROBE_MS,
 };
 use telegram::session::{Event, Session, MAX_FETCH_ATTEMPTS};
 use telegram::telegram::{Attachment, BotIdentity, TelegramConfig, TextStyle};
@@ -394,7 +394,15 @@ fn health_comes_from_the_last_poll_and_goes_stale() {
     assert_eq!(poller.health(1_000), Health::Healthy);
     assert_eq!(poller.health(1_000 + HEALTH_STALE_MS - 1), Health::Healthy);
     assert_eq!(poller.health(1_000 + HEALTH_STALE_MS), Health::Unhealthy);
+    // One failure of the kind that clears by itself does not count.
     poller.record(2_000, &Err("DnsError".to_string()), 1_000);
+    assert_eq!(poller.health(2_000), Health::Healthy);
+    poller.record(3_000, &Err("DnsError".to_string()), 1_000);
+    assert_eq!(poller.health(3_000), Health::Unhealthy);
+    // A refused token counts at once.
+    let mut poller = Poller::default();
+    poller.record(1_000, &ok(json!([])), 1_000);
+    poller.record(2_000, &refused(401, "Unauthorized"), 1_000);
     assert_eq!(poller.health(2_000), Health::Unhealthy);
 }
 
@@ -412,6 +420,7 @@ fn mention_only_learns_the_username_and_says_so_when_it_cannot() {
     };
     let mut api = Script::default();
     api.answer("getMe", Err("ConnectionTimeout".to_string()));
+    api.answer("getMe", Err("ConnectionTimeout".to_string()));
     api.updates(json!([group(1, "@zc_bot hi")]));
     let mut session = session();
     // Unknown username: the message is dropped, as the built-in channel does.
@@ -424,7 +433,7 @@ fn mention_only_learns_the_username_and_says_so_when_it_cannot() {
     // Not asked again within the minute.
     api.now = 30_000;
     session.next_message(&mut api, &cfg);
-    assert_eq!(api.count("getMe"), 1);
+    assert_eq!(api.count("getMe"), 2);
 
     api.now = 61_000;
     api.answer("getMe", ok(json!({ "id": 999, "username": "zc_bot" })));
@@ -1319,4 +1328,132 @@ fn a_stale_button_pressed_during_normal_polling_is_answered() {
         api.bodies("answerCallbackQuery"),
         vec![&json!({ "callback_query_id": "cb1", "text": "⏳ Approval already resolved" })]
     );
+}
+
+// ── what a real network showed ───────────────────────────────────────────────
+
+#[test]
+fn a_request_that_never_reached_telegram_is_sent_once_more() {
+    // Every request opens its own connection, and now and then one stalls.
+    let mut api = Script::default();
+    api.answer("sendMessage", Err("ConnectionTimeout".to_string()));
+    deliver(&mut api, TextStyle::Plain, "555", "hello", &[]).expect("sent on the second try");
+    assert_eq!(api.count("sendMessage"), 2);
+    assert_eq!(api.slept_ms, RETRY_PAUSE_MS);
+
+    // Twice in a row is an error that says what failed.
+    let mut api = Script::default();
+    api.answer("sendMessage", Err("ConnectionTimeout".to_string()));
+    api.answer("sendMessage", Err("ConnectionRefused".to_string()));
+    assert_eq!(
+        deliver(&mut api, TextStyle::Plain, "555", "hello", &[]),
+        Err("telegram sendMessage failed (ConnectionRefused)".to_string())
+    );
+
+    // A request that may have arrived is never sent again: the reply could
+    // show twice.
+    let mut api = Script::default();
+    api.answer("sendMessage", Err("ConnectionReadTimeout".to_string()));
+    assert_eq!(
+        deliver(&mut api, TextStyle::Plain, "555", "hello", &[]),
+        Err("telegram sendMessage failed (ConnectionReadTimeout)".to_string())
+    );
+    assert_eq!(api.count("sendMessage"), 1);
+    assert!(not_sent("DnsError") && not_sent("TlsProtocolError"));
+    assert!(!not_sent("ConnectionReadTimeout") && !not_sent("InternalError"));
+}
+
+#[test]
+fn a_reply_cut_short_by_the_network_says_how_far_it_got() {
+    let text = "line of text\n".repeat(700);
+    let mut api = Script::default();
+    api.answer("sendMessage", ok(json!({ "message_id": 1 })));
+    api.answer("sendMessage", Err("ConnectionTimeout".to_string()));
+    api.answer("sendMessage", Err("ConnectionTimeout".to_string()));
+    assert_eq!(
+        deliver(&mut api, TextStyle::Plain, "555", &text, &[]),
+        Err(
+            "telegram sendMessage failed (ConnectionTimeout) after 1 of 3 parts were delivered"
+                .to_string()
+        )
+    );
+}
+
+#[test]
+fn a_lone_poll_failure_is_retried_quietly() {
+    let mut poller = Poller::default();
+    assert_eq!(poller.record(0, &ok(json!([])), 1_000).1, None);
+    // One connect timeout: no record, still healthy, tried again in a second.
+    let (_, notice) = poller.record(1_000, &Err("ConnectionTimeout".to_string()), 1_000);
+    assert_eq!(notice, None);
+    assert_eq!(poller.health(1_000), Health::Healthy);
+    assert_eq!(poller.next_at_ms(), 2_000);
+    // It worked again: nothing to say.
+    assert_eq!(poller.record(2_000, &ok(json!([])), 1_000).1, None);
+
+    // Two in a row is an outage: reported once, and once when it ends.
+    poller.record(3_000, &Err("ConnectionTimeout".to_string()), 1_000);
+    let (_, notice) = poller.record(4_000, &Err("ConnectionTimeout".to_string()), 1_000);
+    assert!(matches!(
+        notice,
+        Some(Notice::Failed {
+            trouble: Trouble::Unreachable,
+            ..
+        })
+    ));
+    assert_eq!(poller.health(4_000), Health::Unhealthy);
+    assert_eq!(
+        poller.record(6_000, &Err("DnsError".to_string()), 1_000).1,
+        None
+    );
+    let (_, notice) = poller.record(10_000, &ok(json!([])), 1_000);
+    assert_eq!(
+        notice,
+        Some(Notice::Recovered {
+            after: Trouble::Unreachable
+        })
+    );
+    assert_eq!(poller.health(10_000), Health::Healthy);
+    assert!(Trouble::Unreachable.is_transient() && !Trouble::Unauthorized.is_transient());
+}
+
+#[test]
+fn slow_requests_do_not_run_back_to_back() {
+    // Each request takes 800 ms, as it does over a real connection. The gap
+    // counts from the answer, so there is one request every 1.8 s, not one a
+    // second with the instance busy most of the time.
+    let cfg = TelegramConfig {
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut api = Script {
+        call_ms: 800,
+        ..Script::default()
+    };
+    let mut session = session();
+    for step in 0..100 {
+        api.now = step * 100;
+        session.next_message(&mut api, &cfg);
+    }
+    let starts: Vec<u64> = api.calls.iter().map(|(at, _, _)| *at).collect();
+    assert_eq!(starts, vec![0, 1_800, 3_600, 5_400, 7_200, 9_000]);
+}
+
+#[test]
+fn a_poll_keeps_clear_of_what_the_host_just_asked_for() {
+    let mut poller = Poller::default();
+    poller.record(10_000, &ok(json!([])), 1_000);
+    assert_eq!(poller.next_at_ms(), 11_000);
+    // The host sends a reply at 10.2 s: the next poll waits for it.
+    poller.hold(10_200);
+    assert_eq!(poller.next_at_ms(), 10_200 + OUTBOUND_HOLD_MS);
+    // A hold never brings a poll forward.
+    poller.hold(9_000);
+    assert_eq!(poller.next_at_ms(), 10_200 + OUTBOUND_HOLD_MS);
+    // A stream of outbound calls cannot starve polling.
+    for at in (11_000..20_000).step_by(500) {
+        poller.hold(at);
+    }
+    assert_eq!(poller.next_at_ms(), 10_000 + MAX_HOLD_MS);
+    assert!(poller.due(10_000 + MAX_HOLD_MS));
 }

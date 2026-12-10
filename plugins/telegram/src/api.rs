@@ -120,6 +120,61 @@ pub fn within_budget(api: &impl BotApi, started_ms: u64, budget_ms: u64) -> bool
     api.now_ms().saturating_sub(started_ms) < budget_ms
 }
 
+/// Pause before the one retry of a request that never reached Telegram.
+pub const RETRY_PAUSE_MS: u64 = 250;
+
+/// Whether a transport error means the request never reached Telegram: the
+/// name did not resolve, the connection was not made, or TLS did not
+/// complete. Sending such a request again cannot deliver it twice. A read
+/// timeout is not on the list: the request may have arrived.
+pub fn not_sent(error: &str) -> bool {
+    matches!(
+        error,
+        "DnsTimeout"
+            | "DnsError"
+            | "DestinationNotFound"
+            | "DestinationUnavailable"
+            | "DestinationIpUnroutable"
+            | "ConnectionRefused"
+            | "ConnectionTimeout"
+            | "ConnectionLimitReached"
+            | "TlsProtocolError"
+    )
+}
+
+/// Call a Bot API method, and once more if the first attempt never reached
+/// Telegram. Every request opens its own connection, and now and then one
+/// stalls before it is made.
+pub fn call_retrying<A: BotApi>(
+    api: &mut A,
+    method: &str,
+    body: &Value,
+) -> Result<ApiReply, String> {
+    match api.call(method, body) {
+        Err(error) if not_sent(&error) => {
+            api.sleep_ms(RETRY_PAUSE_MS);
+            api.call(method, body)
+        }
+        answer => answer,
+    }
+}
+
+/// [`call_retrying`] for an upload.
+pub fn upload_retrying<A: BotApi>(
+    api: &mut A,
+    method: &str,
+    fields: &[(&str, String)],
+    file: &FilePart<'_>,
+) -> Result<ApiReply, String> {
+    match api.upload(method, fields, file) {
+        Err(error) if not_sent(&error) => {
+            api.sleep_ms(RETRY_PAUSE_MS);
+            api.upload(method, fields, file)
+        }
+        answer => answer,
+    }
+}
+
 // ── multipart/form-data ──────────────────────────────────────────────────────
 
 /// A boundary that does not occur in `data`. `seed` varies it between calls.
