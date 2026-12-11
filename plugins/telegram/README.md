@@ -105,13 +105,16 @@ example `'["a","b"]'`. The schema rejects keys it does not list.
 | `approval_prompts` | boolean | `true` | Ask for tool approvals in the chat. `false` leaves approvals to the host's policy for a channel that cannot ask. |
 | `approval_timeout_secs` | integer, 5 to 600 | `20` | How long a prompt waits for a press. See [Approvals](#approvals). |
 | `approvers` | list of strings | unset | Usernames or numeric ids that may answer an approval prompt. |
-| `poll_interval_ms` | integer, 250 to 60000 | `1000` | Gap between two `getUpdates` requests while nothing is arriving. |
+| `poll_interval_ms` | integer, 250 to 60000 | `1000` | Gap after an early empty answer. A completed server wait counts toward the interval. |
 | `download_media` | boolean | `false` | Fetch photos, documents, voice notes and audio and hand them to the host. See [Files](#files). |
 | `max_media_mb` | integer, 1 to 20 | `20` | Largest file fetched. |
 | `register_commands` | boolean | `true` | Put `/new`, `/clear` and `/stop` in the bot's command menu. |
 
-Config and the token are read inside each call, so an edited value or a
-rotated token applies on the next call. Three values are also read when the
+Calls that start requests or process a batch read current config and credentials.
+An idle tick that only checks an outstanding request needs neither. A token
+refresh for the same bot and origin keeps its inbox and offset. Changing bots
+or origins starts a fresh session when the plugin next reads the credentials.
+Three values are also read when the
 instance starts, because the host asks for them where config is not
 available: `stream_mode`, `approval_prompts` and `bot_username`. After
 changing one of those, reload (`POST /admin/reload`) or restart the daemon.
@@ -120,17 +123,26 @@ changing one of those, reload (`POST /admin/reload`) or restart the daemon.
 
 ### Receiving
 
-The host runs one call on an instance at a time, so a long poll would hold up
-every reply. The plugin asks Telegram with `getUpdates` and `timeout=0`
-instead: `poll_interval_ms` after the last answer while idle, and again at
-once after a request that brought messages. Every request opens its own
-connection, which takes up to a second, so a message reaches the host within
-a second or two of being sent.
+The first `getUpdates` uses `timeout=0` to check the connection and register
+the command menu promptly. Subsequent requests ask Telegram to wait up to
+30 seconds. One request serves all chats. The plugin leaves the HTTP operation
+in the warm instance and returns from `poll-message` whenever the network
+would block. Later calls collect the headers and body. Sending a reply,
+typing, reacting or finishing a draft can proceed during that wait, including
+when the host sends a message without a preceding inbound turn.
 
-A poll also keeps out of the way of a reply. After the host asks the plugin
-to send, edit, react or show typing, the next `getUpdates` waits 1.5 s, so the
-calls of one turn do not each queue behind a poll. A poll is never held back
-more than 5 s past the one before it.
+On the pinned host the listener checks again after 50 to 500 ms while idle.
+A ready message still waits for that host tick. File transfers, username
+lookups, command registration and answers to stale buttons also yield during
+network I/O. A foreground request that encounters the instance's connection
+limit can reclaim the receive connection and retry immediately.
+
+A batch with updates is followed up after handing over ready messages. While
+an album gathers, the next request asks for a one-second server wait. The
+album settles after a later successful poll and at least 700 ms since its
+last new member. Servers that return empty results early are paced by
+`poll_interval_ms`, capped at 700 ms while gathering. A full server wait
+counts toward this gap. Failed polls follow their own retry schedule.
 
 When `getUpdates` fails, the plugin logs the reason once, backs off, and logs
 once more when it works again. A single failure from the last row of the
@@ -141,14 +153,15 @@ or a change in health, and counts as an outage from the second in a row.
 |---|---|
 | 401 or 404 (wrong or revoked token) | stops polling and probes after 60 s, doubling up to 30 minutes |
 | 409 (another consumer, or a webhook is set) | retries after 35 s |
-| 429 | waits for the `retry_after` Telegram gives |
+| 429 | waits for `retry_after`, bounded to 1 s through 10 minutes |
 | 5xx, a non-API answer, or no answer | retries after 1 s, doubling up to 60 s |
 
-`/health` reports the instance from its `getUpdates` requests: `ok` while
-they succeed, `error` while a failure the plugin has logged is going on or
-config and the token cannot be read. The
-health check itself makes no request, except before the first poll, which is
-when `zeroclaw channel doctor` asks.
+`/health` uses observed poll results. Success stays fresh for 90 seconds.
+A first probe still in flight has no success to report. The host gives its
+first negative listener check a grace interval and normally checks again
+after 30 seconds. A standalone doctor check before polling starts still
+uses `getMe`. Group mention filtering only looks up a missing username
+when a received update needs it.
 
 Each message reaches the host with:
 
@@ -158,26 +171,31 @@ Each message reaches the host with:
   answers another message, and `[Forwarded from …]` in front when forwarded;
 - one message for a whole album, once its members have arrived.
 
-Updates the plugin received and had not yet handed to the host when its
-instance was replaced are delivered again by Telegram, so a message can
-arrive twice after a failed call. The offset is confirmed only after a batch
-has been handed over.
+A host trap, cancellation or missed call deadline discards the store,
+including outstanding HTTP handles. The next instance starts with offset
+zero. Telegram can replay an unconfirmed batch, including a message already
+handed over. Normal polling drains the ready queue before confirming the
+batch with a higher offset. Gathering a multi-poll album or reaching an
+approval button can require confirming earlier updates while messages are
+still in memory. Those confirmed items can be lost on a rebuild.
 
 ### Sending
 
 A reply is converted the way the built-in channel converts it: `**bold**`,
 `*italic*`, `` `code` ``, fenced blocks, `[text](https://…)`, `~~strike~~`,
 headers as bold, and tables as preformatted text. If Telegram refuses the
-HTML, the same text is sent plain.
+formatting, the same text is sent plain. A token or access refusal (401 or
+403) ends the send immediately.
 
 A reply over 4096 characters is sent in parts marked `(continues...)` and
 `(continued)`. A split inside a code block closes and reopens the block, and
 a table is never cut inside a row: a long one continues under its header.
 
 A 429 is waited out when Telegram asks for 10 s or less, and fails the send
-otherwise. No request of a call starts later than 20 s into it, so a call
-ends inside the host's 30 s deadline; a reply that runs out of time returns
-an error that says how many parts were delivered.
+otherwise. A split reply checks a 20 s budget before each new text part.
+Foreground HTTP uses the time left in the plugin's 26 s send budget, which
+leaves room under the default 30 s host deadline. A partial-send error
+reports how many parts were delivered.
 
 A request that fails before it reaches Telegram (the name did not resolve,
 the connection was not made, or TLS did not complete) is sent once more after
@@ -243,7 +261,13 @@ the call: the plugin cannot see the host's peer groups, so it cannot tell
 which group members the operator trusts. A press by anyone else is answered
 "Approval not accepted" and logged.
 
-The wait is short. The host bounds every plugin call
+The approval export takes over the same outstanding update request and queues
+ordinary messages for later delivery. It checks pending I/O every 50 ms.
+A new poll inside the prompt has at most the remaining whole seconds of
+server wait. An outstanding normal poll can outlive the prompt and resume
+under the listener. Telegram backoff applies in both paths.
+
+The host bounds every plugin call
 (`plugins.limits.call_timeout_ms`, 30 s by default) and runs nothing else on
 the instance meanwhile, so the plugin waits `approval_timeout_secs` (20 s by
 default), then takes the buttons off the prompt and returns an error, which

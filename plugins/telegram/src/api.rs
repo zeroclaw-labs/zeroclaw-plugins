@@ -5,7 +5,12 @@
 //! in hand; tests implement it with a script. Nothing here holds the token or
 //! a URL, so no error built here can leak either.
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
+use std::rc::{Rc, Weak};
+use std::task::{Context, Poll, Waker};
 
 use serde_json::Value;
 
@@ -38,6 +43,11 @@ impl ApiReply {
             .get("error_code")
             .and_then(Value::as_i64)
             .unwrap_or(i64::from(self.status))
+    }
+
+    /// Removing formatting cannot fix an invalid token or a blocked bot.
+    pub fn access_refused(&self) -> bool {
+        matches!(self.error_code(), 401 | 403) || matches!(self.status, 401 | 403)
     }
 
     /// Telegram's `description`, bounded and with control characters removed.
@@ -92,6 +102,64 @@ pub struct FilePart<'a> {
     pub data: &'a [u8],
 }
 
+/// An owned receive-side operation. Inspect it once per host call. A pending
+/// operation keeps its transport resources, without borrowing the call frame.
+pub type Pending<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
+
+/// The foreground needed this receive operation's connection slot.
+pub const PREEMPTED: &str = "receive operation interrupted for an outbound request";
+
+pub fn inspect<T>(request: &mut Pending<T>) -> Poll<Result<T, String>> {
+    request
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+}
+
+type Exchange<T> = RefCell<Option<Pending<T>>>;
+
+/// Receive I/O normally uses a separate connection. If the host only grants
+/// one slot, drop the background exchanges before retrying the unsent call.
+pub struct ReceiveConnections<T>(RefCell<Vec<Weak<Exchange<T>>>>);
+
+impl<T> Default for ReceiveConnections<T> {
+    fn default() -> Self {
+        Self(RefCell::default())
+    }
+}
+
+impl<T: 'static> ReceiveConnections<T> {
+    pub fn track(&self, exchange: Pending<T>) -> Pending<T> {
+        let slot = Rc::new(RefCell::new(Some(exchange)));
+        let mut live = self.0.borrow_mut();
+        live.retain(|weak| weak.strong_count() != 0);
+        live.push(Rc::downgrade(&slot));
+        Box::pin(poll_fn(move |cx| match slot.borrow_mut().as_mut() {
+            Some(exchange) => exchange.as_mut().poll(cx),
+            None => Poll::Ready(Err(PREEMPTED.to_string())),
+        }))
+    }
+
+    pub fn release(&self) -> bool {
+        let mut released = false;
+        for slot in self
+            .0
+            .borrow_mut()
+            .drain(..)
+            .filter_map(|weak| weak.upgrade())
+        {
+            released |= slot.borrow_mut().take().is_some();
+        }
+        released
+    }
+
+    pub fn foreground<R>(&self, mut send: impl FnMut() -> Result<R, String>) -> Result<R, String> {
+        match send() {
+            Err(error) if error == "ConnectionLimitReached" && self.release() => send(),
+            result => result,
+        }
+    }
+}
+
 /// What the core needs from outside, so its rules can be tested without a
 /// network or a real clock.
 pub trait BotApi {
@@ -101,6 +169,8 @@ pub trait BotApi {
     /// Call a Bot API method with a JSON body. `Err` is why no answer came,
     /// as a short name with no URL in it.
     fn call(&mut self, method: &str, body: &Value) -> Result<ApiReply, String>;
+    /// Start a JSON request without waiting for the connection or the answer.
+    fn begin(&mut self, method: &str, body: &Value) -> Pending<ApiReply>;
     /// Call a Bot API method with form fields and one file.
     fn upload(
         &mut self,
@@ -110,7 +180,7 @@ pub trait BotApi {
     ) -> Result<ApiReply, String>;
     /// Fetch a file by the `file_path` that `getFile` returned, refusing more
     /// than `max_bytes`.
-    fn download(&mut self, file_path: &str, max_bytes: u64) -> Result<Vec<u8>, String>;
+    fn download(&mut self, file_path: &str, max_bytes: u64) -> Pending<Vec<u8>>;
 }
 
 /// Whether a request may still start: a call that began at `started_ms` must
@@ -156,6 +226,47 @@ pub fn call_retrying<A: BotApi>(
             api.call(method, body)
         }
         answer => answer,
+    }
+}
+
+/// One receive-side method, including the same single connect-stage retry
+/// as an outbound method. The pause also yields the instance to the host.
+pub struct ReceiveCall {
+    method: &'static str,
+    body: Value,
+    answer: Option<Pending<ApiReply>>,
+    retry_at: Option<u64>,
+}
+
+impl ReceiveCall {
+    pub fn new(method: &'static str, body: Value) -> Self {
+        Self {
+            method,
+            body,
+            answer: None,
+            retry_at: None,
+        }
+    }
+
+    pub fn step(&mut self, api: &mut impl BotApi) -> Poll<Result<ApiReply, String>> {
+        if self.retry_at.is_some_and(|at| api.now_ms() < at) {
+            return Poll::Pending;
+        }
+        let request = self
+            .answer
+            .get_or_insert_with(|| api.begin(self.method, &self.body));
+        match inspect(request) {
+            Poll::Ready(Err(error)) if error == PREEMPTED => {
+                self.answer = None;
+                Poll::Pending
+            }
+            Poll::Ready(Err(error)) if self.retry_at.is_none() && not_sent(&error) => {
+                self.answer = None;
+                self.retry_at = Some(api.now_ms().saturating_add(RETRY_PAUSE_MS));
+                Poll::Pending
+            }
+            result => result,
+        }
     }
 }
 

@@ -8,8 +8,8 @@
 //! The README lists what the contract cannot carry.
 //!
 //! The host runs one call on an instance at a time and bounds each one, so
-//! `poll-message` asks Telegram for updates with short `getUpdates` requests,
-//! spaced out, and backs off when they fail.
+//! `poll-message` starts a Bot API request or checks one already running.
+//! No receive-side network wait holds the export lock.
 //!
 //! The rules live in the pure modules below, covered by host tests; the
 //! component shim in this file performs the I/O they ask for. The public
@@ -37,13 +37,16 @@ mod component {
     });
 
     use std::cell::RefCell;
+    use std::future::ready;
+    use std::hash::{BuildHasher, RandomState};
+    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     use serde_json::{json, Value};
 
     use crate::api::{
         encode_file_path, multipart_body, multipart_content_type, pick_boundary, ApiReply, BotApi,
-        FilePart,
+        FilePart, Pending, ReceiveConnections,
     };
     use crate::approval::{Decision, Request};
     use crate::outbound::{self, TOO_LARGE};
@@ -86,6 +89,10 @@ mod component {
     /// Everything one instance keeps between calls.
     struct Instance {
         session: Session,
+        account_key: RandomState,
+        account: u64,
+        credential: u64,
+        receive: Rc<ReceiveConnections<http::Answer>>,
         boot: Boot,
         /// Config or the token could not be read on the last poll.
         config_unavailable: bool,
@@ -222,15 +229,22 @@ mod component {
     // ── the Bot API over wasi:http ───────────────────────────────────────────
 
     mod http {
+        use std::borrow::Cow;
+        use std::future::{poll_fn, Future};
+        use std::pin::pin;
+        use std::task::Poll;
+        use std::task::{Context, Waker};
         use std::time::{Duration, Instant};
 
+        use wasip2::clocks::monotonic_clock::subscribe_duration;
         use wasip2::http::outgoing_handler;
         use wasip2::http::types::{
             ErrorCode, Fields, Method, OutgoingBody, OutgoingRequest, RequestOptions, Scheme,
         };
+        use wasip2::io::poll::{poll, Pollable};
         use wasip2::io::streams::StreamError;
 
-        use crate::api::split_http_url;
+        use crate::api::{split_http_url, Pending};
 
         /// Per-request bounds. `wasi:http` applies the first three; writing
         /// the request and reading the answer stop at `total`, and the answer
@@ -281,6 +295,7 @@ mod component {
                 }
                 self.connect = self.connect.min(left);
                 self.first_byte = self.first_byte.min(left);
+                self.between_bytes = self.between_bytes.min(left);
                 self.total = self.total.min(left);
                 Some(self)
             }
@@ -313,16 +328,12 @@ mod component {
             name.trim_start_matches("ErrorCode::").to_string()
         }
 
-        /// One request with `headers` and an optional body.
-        pub fn request(
+        fn prepare(
             verb: Verb,
             url: &str,
             headers: &[(&str, &str)],
-            body: Option<&[u8]>,
             limits: &Limits,
-        ) -> Result<Answer, String> {
-            let started = Instant::now();
-            let deadline = started + limits.total;
+        ) -> Result<(OutgoingRequest, RequestOptions), String> {
             let target = split_http_url(url).ok_or("not an http or https URL")?;
             let list: Vec<(String, Vec<u8>)> = headers
                 .iter()
@@ -351,70 +362,187 @@ mod component {
             let _ = options.set_connect_timeout(Some(nanos(limits.connect)));
             let _ = options.set_first_byte_timeout(Some(nanos(limits.first_byte)));
             let _ = options.set_between_bytes_timeout(Some(nanos(limits.between_bytes)));
-            let outgoing = request
-                .body()
-                .map_err(|()| "the request body is unavailable".to_string())?;
+            Ok((request, options))
+        }
+
+        /// Foreground exports may wait for I/O up to their deadline. A
+        /// receive-side export always returns control to the listener.
+        struct Wait {
+            deadline: Instant,
+            alarm: Option<Pollable>,
+        }
+
+        impl Wait {
+            fn pending<T>(&self, io: impl FnOnce() -> Pollable) -> Poll<Result<T, String>> {
+                if let Some(alarm) = &self.alarm {
+                    let _ = poll(&[&io(), alarm]);
+                }
+                if Instant::now() >= self.deadline {
+                    Poll::Ready(Err("request timed out".to_string()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+
+        /// Construct the request using this frame's credentials. Only its
+        /// WASI handles and payload are needed once handle() has dispatched it.
+        fn exchange<'a>(
+            verb: Verb,
+            url: &str,
+            headers: &[(&str, &str)],
+            payload: Option<Cow<'a, [u8]>>,
+            limits: Limits,
+            foreground: bool,
+        ) -> Result<impl Future<Output = Result<Answer, String>> + 'a, String> {
+            let wait = Wait {
+                deadline: Instant::now() + limits.total,
+                alarm: foreground.then(|| subscribe_duration(nanos(limits.total))),
+            };
+            let (request, options) = prepare(verb, url, headers, &limits)?;
+            let outgoing = request.body().map_err(|()| "request body unavailable")?;
             let future = outgoing_handler::handle(request, Some(options))
                 .map_err(|error| error_name(&error))?;
-            if let Some(bytes) = body {
-                let stream = outgoing
-                    .write()
-                    .map_err(|()| "the request body stream is unavailable".to_string())?;
-                for chunk in bytes.chunks(4096) {
-                    if Instant::now() >= deadline {
-                        return Err("sending the request timed out".to_string());
-                    }
-                    stream
-                        .blocking_write_and_flush(chunk)
-                        .map_err(|_| "writing the request failed".to_string())?;
-                }
-            }
-            OutgoingBody::finish(outgoing, None).map_err(|error| error_name(&error))?;
-            let response = loop {
-                match future.get() {
-                    Some(result) => break result,
-                    None => future.subscribe().block(),
-                }
-            };
-            let response = response
-                .map_err(|()| "the response was already taken".to_string())?
-                .map_err(|error| error_name(&error))?;
-            let status = response.status();
-            let incoming = response
-                .consume()
-                .map_err(|()| "the response body is unavailable".to_string())?;
-            let stream = incoming
-                .stream()
-                .map_err(|()| "the response body stream is unavailable".to_string())?;
-            let mut bytes = Vec::new();
-            let mut complete = false;
-            let mut over_limit = false;
-            while Instant::now() < deadline {
-                match stream.blocking_read(64 * 1024) {
-                    Ok(chunk) => {
-                        bytes.extend_from_slice(&chunk);
-                        if bytes.len() > limits.max_body {
-                            over_limit = true;
-                            break;
+            Ok(async move {
+                let written: Result<(), String> = async {
+                    if let Some(bytes) = &payload {
+                        let stream = outgoing
+                            .write()
+                            .map_err(|()| "request stream unavailable")?;
+                        let mut rest: &[u8] = bytes;
+                        while !rest.is_empty() {
+                            let n = poll_fn(|_| match stream.check_write() {
+                                Ok(0) => wait.pending(|| stream.subscribe()),
+                                Ok(n) => Poll::Ready(Ok(n)),
+                                Err(_) => {
+                                    Poll::Ready(Err("writing the request failed".to_string()))
+                                }
+                            })
+                            .await?;
+                            let n = rest.len().min(usize::try_from(n).unwrap_or(usize::MAX));
+                            stream
+                                .write(&rest[..n])
+                                .map_err(|_| "writing the request failed")?;
+                            rest = &rest[n..];
                         }
                     }
-                    Err(StreamError::Closed) => {
-                        complete = true;
-                        break;
+                    Ok(())
+                }
+                .await;
+                if written.is_ok() {
+                    OutgoingBody::finish(outgoing, None).map_err(|error| error_name(&error))?;
+                } else {
+                    // A connect refusal can close the output stream first.
+                    // Obtain the authoritative transport error from the future.
+                    drop(outgoing);
+                }
+                let headers_ready = future.subscribe();
+                let response = poll_fn(|_| {
+                    if headers_ready.ready() {
+                        if let Some(result) = future.get() {
+                            return Poll::Ready(
+                                result.map_err(|()| "response already taken".to_string()),
+                            );
+                        }
                     }
-                    Err(_) => break,
+                    wait.pending(|| future.subscribe())
+                })
+                .await?
+                .map_err(|error| error_name(&error))?;
+                written?;
+                drop(headers_ready);
+                let status = response.status();
+                let incoming = response
+                    .consume()
+                    .map_err(|()| "response body unavailable")?;
+                let stream = incoming
+                    .stream()
+                    .map_err(|()| "response stream unavailable")?;
+                let mut body = Vec::new();
+                let read = poll_fn(|_| {
+                    // Bound imports and copying per tick, also for tiny chunks.
+                    for _ in 0..64 {
+                        match stream.read(64 * 1024) {
+                            Ok(chunk) if chunk.is_empty() => {
+                                return wait.pending(|| stream.subscribe())
+                            }
+                            Ok(chunk) if chunk.len() > limits.max_body - body.len() => {
+                                return Poll::Ready(Ok(true));
+                            }
+                            Ok(chunk) => body.extend_from_slice(&chunk),
+                            Err(StreamError::Closed) => return Poll::Ready(Ok(false)),
+                            Err(_) => {
+                                return Poll::Ready(Err("reading the response failed".to_string()))
+                            }
+                        }
+                    }
+                    Poll::Pending
+                })
+                .await;
+                drop(stream);
+                drop(incoming);
+                Ok(Answer {
+                    status,
+                    body,
+                    complete: read.is_ok(),
+                    over_limit: read.unwrap_or(false),
+                })
+            })
+        }
+
+        /// Complete a foreground request before returning from the export.
+        pub fn request(
+            verb: Verb,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+            limits: &Limits,
+        ) -> Result<Answer, String> {
+            let deadline = Instant::now() + limits.total;
+            let mut request = pin!(exchange(
+                verb,
+                url,
+                headers,
+                body.map(Cow::Borrowed),
+                *limits,
+                true
+            )?);
+            while Instant::now() < deadline {
+                if let Poll::Ready(answer) = request
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                {
+                    return answer;
                 }
             }
-            // The stream is a child of the body and must go first.
-            drop(stream);
-            drop(incoming);
-            bytes.truncate(limits.max_body);
-            Ok(Answer {
-                status,
-                body: bytes,
-                complete,
-                over_limit,
-            })
+            Err("request timed out".to_string())
+        }
+
+        /// Keep the absolute lifetime bound across exports, including a
+        /// connection that produces a trickle of data or never becomes ready.
+        pub fn begin(
+            verb: Verb,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: Option<Vec<u8>>,
+            limits: Limits,
+        ) -> Result<Pending<Answer>, String> {
+            let deadline = Instant::now() + limits.total;
+            let mut request = Box::pin(exchange(
+                verb,
+                url,
+                headers,
+                body.map(Cow::Owned),
+                limits,
+                false,
+            )?);
+            Ok(Box::pin(poll_fn(move |cx| {
+                if Instant::now() >= deadline {
+                    Poll::Ready(Err("receive request timed out".to_string()))
+                } else {
+                    request.as_mut().poll(cx)
+                }
+            })))
         }
     }
 
@@ -423,6 +551,7 @@ mod component {
     struct Telegram<'a> {
         base: &'a str,
         token: &'a str,
+        receive: Rc<ReceiveConnections<http::Answer>>,
         /// No request of this call runs past this.
         deadline: Instant,
     }
@@ -445,16 +574,22 @@ mod component {
             body: &[u8],
             limits: http::Limits,
         ) -> Result<ApiReply, String> {
-            let answer = http::request(
-                http::Verb::Post,
-                &self.method_url(method),
-                &[("content-type", content_type), ("user-agent", USER_AGENT)],
-                Some(body),
-                &self.limits(limits)?,
-            )?;
+            let answer = self.receive.foreground(|| {
+                http::request(
+                    http::Verb::Post,
+                    &self.method_url(method),
+                    &[("content-type", content_type), ("user-agent", USER_AGENT)],
+                    Some(body),
+                    &self.limits(limits)?,
+                )
+            })?;
             Ok(ApiReply {
                 status: answer.status,
-                body: serde_json::from_slice(&answer.body).unwrap_or(Value::Null),
+                body: if answer.complete && !answer.over_limit {
+                    serde_json::from_slice(&answer.body).unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                },
             })
         }
     }
@@ -493,50 +628,110 @@ mod component {
             )
         }
 
-        fn download(&mut self, file_path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+        fn begin(&mut self, method: &str, body: &Value) -> Pending<ApiReply> {
+            let mut limits = http::API;
+            if method == "getUpdates" {
+                let wait = Duration::from_secs(body["timeout"].as_u64().unwrap_or_default());
+                limits.first_byte += wait;
+                limits.total += wait;
+            }
+            let request = http::begin(
+                http::Verb::Post,
+                &self.method_url(method),
+                &[
+                    ("content-type", "application/json"),
+                    ("user-agent", USER_AGENT),
+                ],
+                Some(body.to_string().into_bytes()),
+                limits,
+            );
+            let answer = match request {
+                Ok(request) => self.receive.track(request),
+                Err(error) => return Box::pin(ready(Err(error))),
+            };
+            Box::pin(async move {
+                let answer = answer.await?;
+                if !answer.complete {
+                    return Err("reading the response failed".to_string());
+                }
+                if answer.over_limit {
+                    return Err("Bot API response exceeded the size limit".to_string());
+                }
+                Ok(ApiReply {
+                    status: answer.status,
+                    body: serde_json::from_slice(&answer.body).unwrap_or(Value::Null),
+                })
+            })
+        }
+
+        fn download(&mut self, file_path: &str, max_bytes: u64) -> Pending<Vec<u8>> {
             let url = format!(
                 "{}/file/bot{}/{}",
                 self.base,
                 self.token,
                 encode_file_path(file_path)
             );
-            let mut limits = self.limits(http::TRANSFER)?;
+            let mut limits = http::TRANSFER;
             limits.max_body = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-            let answer = http::request(
+            let answer = match http::begin(
                 http::Verb::Get,
                 &url,
                 &[("user-agent", USER_AGENT)],
                 None,
-                &limits,
-            )?;
-            if !(200..300).contains(&answer.status) {
-                return Err(format!("the download answered {}", answer.status));
-            }
-            if answer.over_limit {
-                return Err(TOO_LARGE.to_string());
-            }
-            if !answer.complete {
-                return Err("the download did not finish in time".to_string());
-            }
-            Ok(answer.body)
+                limits,
+            ) {
+                Ok(request) => self.receive.track(request),
+                Err(error) => return Box::pin(ready(Err(error))),
+            };
+            Box::pin(async move {
+                let answer = answer.await?;
+                if !(200..300).contains(&answer.status) {
+                    return Err(format!("the download answered {}", answer.status));
+                }
+                if answer.over_limit {
+                    return Err(TOO_LARGE.to_string());
+                }
+                if !answer.complete {
+                    return Err("reading the file failed".to_string());
+                }
+                Ok(answer.body)
+            })
         }
     }
 
     /// Run `work` with the current config and a Bot API client. The token is
     /// read here and dropped when `work` returns.
     fn with_api<R>(
-        limit: Duration,
+        limit: impl FnOnce(&TelegramConfig) -> Duration,
         work: impl FnOnce(&mut Instance, &TelegramConfig, &mut Telegram<'_>) -> R,
     ) -> Result<R, String> {
-        let deadline = Instant::now() + limit;
+        let started = Instant::now();
         let cfg = public_config()?;
+        let deadline = started + limit(&cfg);
         let token = bot_token()?;
-        let mut api = Telegram {
-            base: &cfg.api_base_url,
-            token: &token,
-            deadline,
-        };
         let done = with_instance(|instance| {
+            let id = bot_id_from_token(&token);
+            let credential = instance.account_key.hash_one(token.as_str());
+            let account = instance
+                .account_key
+                .hash_one((cfg.api_base_url.as_str(), id));
+            if account != instance.account || (id.is_none() && credential != instance.credential) {
+                instance.session = Session::new(BotIdentity {
+                    id,
+                    username: cfg.bot_username.clone(),
+                });
+                instance.account = account;
+            } else if credential != instance.credential {
+                instance.receive.release();
+                instance.session.refresh_token();
+            }
+            instance.credential = credential;
+            let mut api = Telegram {
+                base: &cfg.api_base_url,
+                token: &token,
+                deadline,
+                receive: instance.receive.clone(),
+            };
             let result = work(instance, &cfg, &mut api);
             (result, std::mem::take(&mut instance.session.events))
         });
@@ -546,16 +741,11 @@ mod component {
         Ok(result)
     }
 
-    /// [`with_api`] for something the host asks the instance to do. The next
-    /// poll then waits a moment, so the calls of one turn run back to back.
+    /// The ordinary deadline for an outbound call.
     fn outbound<R>(
         work: impl FnOnce(&mut Instance, &TelegramConfig, &mut Telegram<'_>) -> R,
     ) -> Result<R, String> {
-        with_api(CALL_LIMIT, |instance, cfg, api| {
-            let result = work(instance, cfg, api);
-            instance.session.poller.hold(now_ms());
-            result
-        })
+        with_api(|_| CALL_LIMIT, work)
     }
 
     /// Ask Telegram whether it accepts the token. Used only before the first
@@ -623,12 +813,20 @@ mod component {
         /// No network here: the first `poll-message` reaches Telegram.
         fn configure() -> Result<(), String> {
             let cfg = public_config()?;
-            let bot_id = bot_id_from_token(&bot_token()?);
+            let token = bot_token()?;
+            let bot_id = bot_id_from_token(&token);
+            let account_key = RandomState::new();
+            let account = account_key.hash_one((cfg.api_base_url.as_str(), bot_id));
+            let credential = account_key.hash_one(token.as_str());
             let instance = Instance {
                 session: Session::new(BotIdentity {
                     id: bot_id,
                     username: cfg.bot_username.clone(),
                 }),
+                account_key,
+                account,
+                credential,
+                receive: Rc::default(),
                 boot: Boot {
                     drafts: cfg.stream_mode == StreamMode::Partial,
                     approvals: cfg.approval_prompts,
@@ -680,22 +878,18 @@ mod component {
         /// A queued message if one is ready; otherwise one bounded step: one
         /// file of the next message, or one `getUpdates` when one is due.
         fn poll_message() -> Option<InboundMessage> {
-            let idle = with_instance(|instance| {
-                instance.session.inbox.is_empty() && !instance.session.poller.due(now_ms())
-            })
-            .unwrap_or(true);
+            let idle =
+                with_instance(|instance| !instance.session.needs_service(now_ms())).unwrap_or(true);
             if idle {
                 return None;
             }
-            match with_api(CALL_LIMIT, |instance, cfg, api| {
-                instance.config_unavailable = false;
-                let message = instance.session.next_message(api, cfg);
-                if message.is_some() {
-                    // The host is about to react, show typing and reply.
-                    instance.session.poller.hold(now_ms());
-                }
-                message
-            }) {
+            match with_api(
+                |_| CALL_LIMIT,
+                |instance, cfg, api| {
+                    instance.config_unavailable = false;
+                    instance.session.next_message(api, cfg)
+                },
+            ) {
                 Ok(message) => message.map(to_wit),
                 Err(error) => {
                     // Reported when it starts, not on every poll.
@@ -719,14 +913,21 @@ mod component {
 
         fn get_channel_capabilities() -> ChannelCapabilities {
             let mut capabilities = ChannelCapabilities::HEALTH_CHECK
-                | ChannelCapabilities::SELF_HANDLE
-                | ChannelCapabilities::SELF_ADDRESSED_MENTION
                 | ChannelCapabilities::START_TYPING
                 | ChannelCapabilities::ADD_REACTION
                 | ChannelCapabilities::REMOVE_REACTION;
-            let (drafts, approvals) =
-                with_instance(|instance| (instance.boot.drafts, instance.boot.approvals))
-                    .unwrap_or((false, false));
+            let (drafts, approvals, named) = with_instance(|instance| {
+                (
+                    instance.boot.drafts,
+                    instance.boot.approvals,
+                    instance.boot.username.is_some(),
+                )
+            })
+            .unwrap_or_default();
+            if named {
+                capabilities |=
+                    ChannelCapabilities::SELF_HANDLE | ChannelCapabilities::SELF_ADDRESSED_MENTION;
+            }
             if drafts {
                 capabilities |= ChannelCapabilities::SUPPORTS_DRAFT_UPDATES
                     | ChannelCapabilities::SEND_DRAFT
@@ -877,22 +1078,20 @@ mod component {
             recipient: String,
             request: ApprovalRequest,
         ) -> Result<Option<ApprovalResponse>, String> {
-            let wait = public_config()?.approval_timeout_secs;
-            let limit = Duration::from_secs(wait) + APPROVAL_MARGIN;
             let request = Request {
                 tool_name: request.tool_name,
                 arguments_summary: request.arguments_summary,
                 position: request.position.map(|at| (at.index, at.total)),
             };
             let approval_id = format!("{:016x}", seed());
-            let decision = with_api(limit, |instance, cfg, api| {
-                let decision =
+            let decision = with_api(
+                |cfg| Duration::from_secs(cfg.approval_timeout_secs) + APPROVAL_MARGIN,
+                |instance, cfg, api| {
                     instance
                         .session
-                        .request_approval(api, cfg, &recipient, &request, &approval_id);
-                instance.session.poller.hold(now_ms());
-                decision
-            })??;
+                        .request_approval(api, cfg, &recipient, &request, &approval_id)
+                },
+            )??;
             Ok(Some(match decision {
                 Decision::Approve => ApprovalResponse::Approve,
                 Decision::Deny => ApprovalResponse::Deny,

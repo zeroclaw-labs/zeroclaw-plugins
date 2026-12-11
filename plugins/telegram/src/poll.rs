@@ -27,13 +27,8 @@ pub const CONFLICT_RETRY_MS: u64 = 35_000;
 pub const MAX_RATE_LIMIT_WAIT_MS: u64 = 600_000;
 /// A last success older than this no longer counts as healthy.
 pub const HEALTH_STALE_MS: u64 = 90_000;
-/// After the host asks this instance for something, the next `getUpdates`
-/// waits this long, so the calls of one turn (the reaction, typing, the
-/// reply) do not each queue behind a poll.
-pub const OUTBOUND_HOLD_MS: u64 = 1_500;
-/// However busy the instance is, a poll is not held back longer than this
-/// after the one before it.
-pub const MAX_HOLD_MS: u64 = 5_000;
+/// The server wait of a normal outstanding request, driven between exports.
+pub const IDLE_TIMEOUT_SECS: u64 = 30;
 
 /// Why polling is not working.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,8 +126,6 @@ pub struct Poller {
     /// The failure the operator has been told about and not yet told is over.
     reported: Option<Trouble>,
     last_ok_ms: Option<u64>,
-    /// When the last answer, good or bad, arrived.
-    last_request_ms: u64,
     answered: bool,
 }
 
@@ -147,7 +140,6 @@ impl Default for Poller {
             failures: 0,
             reported: None,
             last_ok_ms: None,
-            last_request_ms: 0,
             answered: false,
         }
     }
@@ -157,6 +149,22 @@ impl Poller {
     /// Whether a request is due.
     pub fn due(&self, now_ms: u64) -> bool {
         now_ms >= self.next_at_ms
+    }
+
+    /// A newly posted prompt can receive immediately after a quiet poll.
+    /// A recorded outage still owns its retry time.
+    pub fn prompt_posted(&mut self, now_ms: u64) {
+        if self.trouble.is_none() {
+            self.next_at_ms = now_ms;
+        }
+    }
+
+    /// The old credential's outage says nothing about the replacement.
+    pub fn retry_with_new_token(&mut self) {
+        *self = Self {
+            offset: self.offset,
+            ..Self::default()
+        };
     }
 
     /// When the next request may start.
@@ -173,14 +181,23 @@ impl Poller {
         self.trouble
     }
 
-    /// The `getUpdates` body. `timeout` is 0: a call must not hold the
-    /// instance, because the host runs one call at a time and a reply would
-    /// wait behind it.
-    pub fn request(&self) -> Value {
+    /// Start with a short probe for health and command registration. While
+    /// gathering an album a later successful poll must witness its quiet time.
+    pub fn timeout_secs(&self, gathering: bool) -> u64 {
+        if !self.answered || self.trouble.is_some() {
+            0
+        } else if gathering {
+            1
+        } else {
+            IDLE_TIMEOUT_SECS
+        }
+    }
+
+    pub fn request(&self, timeout_secs: u64) -> Value {
         json!({
             "offset": self.offset,
             "limit": POLL_LIMIT,
-            "timeout": 0,
+            "timeout": timeout_secs,
             "allowed_updates": ["message", "callback_query"],
         })
     }
@@ -196,13 +213,12 @@ impl Poller {
         interval_ms: u64,
     ) -> (Vec<(i64, &'a Value)>, Option<Notice>) {
         self.answered = true;
-        self.last_request_ms = now_ms;
         let (trouble, code, detail, retry_after) = match answer {
             Ok(reply) if reply.ok() => {
                 let updates =
                     crate::telegram::extract_updates(reply.result().unwrap_or(&Value::Null));
                 if let Some(last) = updates.iter().map(|(id, _)| *id).max() {
-                    self.offset = self.offset.max(last + 1);
+                    self.offset = self.offset.max(last.saturating_add(1));
                 }
                 self.next_at_ms = if updates.is_empty() {
                     now_ms.saturating_add(interval_ms)
@@ -269,16 +285,6 @@ impl Poller {
             None
         };
         (Vec::new(), notice)
-    }
-
-    /// Keep the next request clear of work the host has just asked this
-    /// instance for. The hold never pushes a poll further than
-    /// [`MAX_HOLD_MS`] past the previous one.
-    pub fn hold(&mut self, now_ms: u64) {
-        let until = now_ms
-            .saturating_add(OUTBOUND_HOLD_MS)
-            .min(self.last_request_ms.saturating_add(MAX_HOLD_MS));
-        self.next_at_ms = self.next_at_ms.max(until);
     }
 
     /// Health from what the requests have shown: healthy while the last

@@ -5,9 +5,14 @@
 //! tests. They follow ZeroClaw's built-in Telegram channel unless a comment
 //! says otherwise.
 
+use std::task::Poll;
+
 use serde_json::{json, Value};
 
-use crate::api::{call_retrying, upload_retrying, within_budget, ApiReply, BotApi, FilePart};
+use crate::api::{
+    call_retrying, inspect, upload_retrying, within_budget, ApiReply, BotApi, FilePart, Pending,
+    ReceiveCall,
+};
 use crate::format::{
     mark_chunk, markdown_to_html, parse_attachment_markers, parse_url_only_attachment,
     split_message, truncate_bytes, FileKind, UrlAttachment,
@@ -158,6 +163,13 @@ pub fn send_text<A: BotApi>(
                 Posted::RateLimited(reply) => {
                     return Err(format!(
                         "telegram sendMessage rate limited ({}){}",
+                        reply.summary(),
+                        progress(index, total)
+                    ));
+                }
+                Posted::Failed(reply) if reply.access_refused() => {
+                    return Err(format!(
+                        "telegram sendMessage failed ({}){}",
                         reply.summary(),
                         progress(index, total)
                     ));
@@ -554,26 +566,18 @@ pub fn remove_reaction<A: BotApi>(
 }
 
 /// The commands the host handles on every channel.
-pub fn register_commands<A: BotApi>(api: &mut A) -> Result<(), String> {
-    let reply = call_retrying(
-        api,
+pub fn register_commands() -> ReceiveCall {
+    ReceiveCall::new(
         "setMyCommands",
-        &json!({ "commands": [
+        json!({ "commands": [
             { "command": "new", "description": "Start a new conversation session" },
             { "command": "clear", "description": "Clear this conversation session" },
             { "command": "stop", "description": "Cancel the current in-flight task" },
         ] }),
-    )?;
-    if reply.accepted() {
-        Ok(())
-    } else {
-        Err(reply.summary())
-    }
+    )
 }
 
-/// Ask Telegram who the bot is. Returns its username.
-pub fn fetch_username<A: BotApi>(api: &mut A) -> Result<String, String> {
-    let reply = call_retrying(api, "getMe", &json!({}))?;
+pub fn username(reply: ApiReply) -> Result<String, String> {
     if !reply.ok() {
         return Err(reply.summary());
     }
@@ -595,42 +599,64 @@ pub enum FetchError {
     Transient(String),
 }
 
-/// Fetch one inbound file: `getFile`, then the download.
-pub fn fetch_media<A: BotApi>(
-    api: &mut A,
-    media: &MediaRef,
-    max_bytes: u64,
-) -> Result<Attachment, FetchError> {
-    if media.size.is_some_and(|size| size > max_bytes) {
-        return Err(FetchError::Permanent(format!(
-            "larger than the {} MB limit",
-            max_bytes / (1024 * 1024)
-        )));
+/// The two requests for one inbound file. Neither holds an export while
+/// waiting. Only the front message owns a fetch.
+pub enum Fetch {
+    Locate(ReceiveCall),
+    Download(Pending<Vec<u8>>),
+}
+
+impl Fetch {
+    pub fn new(media: &MediaRef) -> Self {
+        Self::Locate(ReceiveCall::new(
+            "getFile",
+            json!({ "file_id": media.file_id }),
+        ))
     }
-    let reply = call_retrying(api, "getFile", &json!({ "file_id": media.file_id }))
-        .map_err(FetchError::Transient)?;
-    let Some(file_path) = reply
-        .result()
-        .and_then(|result| result.get("file_path"))
-        .and_then(Value::as_str)
-    else {
-        // Telegram answers 400 for a file it will not serve (over 20 MB,
-        // expired) and 403 when the bot lost access.
-        return Err(match reply.error_code() {
-            400 | 403 => FetchError::Permanent(reply.summary()),
-            _ => FetchError::Transient(reply.summary()),
-        });
-    };
-    let data = api.download(file_path, max_bytes).map_err(|error| {
-        if error == TOO_LARGE {
-            FetchError::Permanent(error)
-        } else {
-            FetchError::Transient(error)
+
+    pub fn step(
+        &mut self,
+        api: &mut impl BotApi,
+        media: &MediaRef,
+        max_bytes: u64,
+    ) -> Poll<Result<Attachment, FetchError>> {
+        if media.size.is_some_and(|size| size > max_bytes) {
+            return Poll::Ready(Err(FetchError::Permanent(format!(
+                "larger than the {} MB limit",
+                max_bytes / (1024 * 1024)
+            ))));
         }
-    })?;
-    Ok(Attachment {
-        file_name: media.file_name.clone(),
-        mime_type: media.mime_type.clone(),
-        data,
-    })
+        if let Self::Locate(call) = self {
+            let reply = std::task::ready!(call.step(api)).map_err(FetchError::Transient)?;
+            let Some(path) = reply
+                .result()
+                .and_then(|r| r.get("file_path"))
+                .and_then(Value::as_str)
+            else {
+                return Poll::Ready(Err(match reply.error_code() {
+                    400 | 403 => FetchError::Permanent(reply.summary()),
+                    _ => FetchError::Transient(reply.summary()),
+                }));
+            };
+            *self = Self::Download(api.download(path, max_bytes));
+        }
+        let Self::Download(download) = self else {
+            unreachable!()
+        };
+        let data = std::task::ready!(inspect(download)).map_err(|error| {
+            if error == TOO_LARGE {
+                FetchError::Permanent(error)
+            } else {
+                FetchError::Transient(error)
+            }
+        })?;
+        if data.len() as u64 > max_bytes {
+            return Poll::Ready(Err(FetchError::Permanent(TOO_LARGE.to_string())));
+        }
+        Poll::Ready(Ok(Attachment {
+            file_name: media.file_name.clone(),
+            mime_type: media.mime_type.clone(),
+            data,
+        }))
+    }
 }
