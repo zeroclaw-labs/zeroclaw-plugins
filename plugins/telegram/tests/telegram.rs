@@ -334,10 +334,10 @@ fn an_album_becomes_one_message_after_it_settles() {
     assert!(inbox.is_empty());
     assert!(inbox.gathering());
 
-    inbox.settle(1_100); // the poll that brought the members
-    inbox.settle(1_400); // a later poll, but too soon
+    assert!(inbox.settle(1_100, None).is_empty()); // the poll that brought the members
+    assert!(inbox.settle(1_400, None).is_empty()); // a later poll, but too soon
     assert!(inbox.is_empty());
-    inbox.settle(1_800);
+    assert!(inbox.settle(1_800, None).is_empty());
     assert!(!inbox.gathering());
     let album = inbox.pop().expect("the album is ready");
     assert_eq!(album.id, "telegram_-1001_10");
@@ -353,7 +353,6 @@ fn a_message_outside_an_album_is_ready_at_once() {
     inbox.accept(message(&private_text("one", 5, 1, None), &cfg), 0);
     inbox.accept(message(&private_text("two", 5, 2, None), &cfg), 0);
     assert_eq!(inbox.len(), 2);
-    assert!(inbox.has_room());
     assert_eq!(
         inbox.front_mut().map(|m| m.content.clone()).as_deref(),
         Some("one")

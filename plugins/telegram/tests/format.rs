@@ -3,7 +3,7 @@
 
 use telegram::format::{
     escape_html, mark_chunk, markdown_to_html, parse_attachment_markers, parse_url_only_attachment,
-    split_message, table_spans, truncate_bytes, FileKind, UrlAttachment,
+    split_message, table_spans, truncate_utf16, FileKind, UrlAttachment,
 };
 use telegram::telegram::MAX_MESSAGE_CHARS;
 
@@ -179,9 +179,9 @@ fn markers_are_kept_off_a_part_they_would_push_over_the_limit() {
 
 #[test]
 fn truncation_stops_on_a_character_boundary() {
-    assert_eq!(truncate_bytes("héllo", 2), "h");
-    assert_eq!(truncate_bytes("héllo", 3), "hé");
-    assert_eq!(truncate_bytes("abc", 10), "abc");
+    assert_eq!(truncate_utf16("h🦀llo", 2), "h");
+    assert_eq!(truncate_utf16("h🦀llo", 3), "h🦀");
+    assert_eq!(truncate_utf16("abc", 10), "abc");
 }
 
 #[test]

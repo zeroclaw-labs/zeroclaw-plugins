@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 
-use crate::telegram::MAX_MESSAGE_CHARS;
+use crate::telegram::{TextStyle, MAX_MESSAGE_CHARS};
 
 const CONTINUED_PREFIX: &str = "(continued)\n\n";
 const CONTINUES_SUFFIX: &str = "\n\n(continues...)";
@@ -293,14 +293,154 @@ fn wrap_tables(text: &str) -> String {
 
 // ── Splitting ────────────────────────────────────────────────────────────────
 
-fn chars(text: &str) -> usize {
-    text.chars().count()
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
 }
 
-fn byte_index_after_chars(text: &str, count: usize) -> usize {
-    text.char_indices()
-        .nth(count)
-        .map_or(text.len(), |(index, _)| index)
+/// The longest prefix within the limit, without cutting a surrogate pair.
+pub fn truncate_utf16(text: &str, limit: usize) -> &str {
+    let mut units = 0;
+    for (at, ch) in text.char_indices() {
+        units += ch.len_utf16();
+        if units > limit {
+            return &text[..at];
+        }
+    }
+    text
+}
+
+fn html_text_len(html: &str) -> usize {
+    let mut chars = html.chars().peekable();
+    let mut units = 0;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '<' => {
+                let mut quote = None;
+                for next in chars.by_ref() {
+                    if quote == Some(next) {
+                        quote = None;
+                    } else if quote.is_none() {
+                        match next {
+                            '\'' | '"' => quote = Some(next),
+                            '>' => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            '&' => {
+                let mut entity = String::new();
+                while chars
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '#')
+                {
+                    entity.push(chars.next().unwrap());
+                }
+                let decoded = match entity.as_str() {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    _ => entity
+                        .strip_prefix("#x")
+                        .and_then(|n| u32::from_str_radix(n, 16).ok())
+                        .or_else(|| entity.strip_prefix('#')?.parse().ok())
+                        .and_then(char::from_u32),
+                };
+                if let Some(c) = decoded.filter(|_| chars.next_if_eq(&';').is_some()) {
+                    units += c.len_utf16();
+                } else {
+                    units += 1 + entity.len();
+                }
+            }
+            _ => units += ch.len_utf16(),
+        }
+    }
+    units
+}
+
+/// Count text in Telegram's raw Markdown modes. Inside code only the
+/// closing delimiter and escapes are special. The URL behind a link is hidden.
+fn markdown_text_len(text: &str, v2: bool) -> usize {
+    let mut rest = text;
+    let mut units = 0;
+    let mut code = "";
+    let mut line_start = true;
+    while let Some(ch) = rest.chars().next() {
+        if ch == '\\' {
+            if let Some(literal) = rest[1..].chars().next().filter(|c| {
+                if !code.is_empty() {
+                    v2 && matches!(c, '\\' | '`')
+                } else if v2 {
+                    c.is_ascii()
+                } else {
+                    "_*[`".contains(*c)
+                }
+            }) {
+                rest = &rest[1 + literal.len_utf8()..];
+                units += literal.len_utf16();
+                line_start = false;
+                continue;
+            }
+        }
+        if !code.is_empty() {
+            if let Some(after) = rest.strip_prefix(code) {
+                rest = after;
+                code = "";
+                continue;
+            }
+        } else if ch == '`' {
+            code = if rest.starts_with("```") { "```" } else { "`" };
+            rest = &rest[code.len()..];
+            if code == "```" {
+                if let Some((lang, body)) = rest.split_once('\n') {
+                    if !lang.contains([' ', '`']) {
+                        rest = body;
+                    }
+                }
+            }
+            continue;
+        } else if let Some(url) = rest.strip_prefix("](") {
+            let mut escaped = false;
+            let end = url.char_indices().find(|(_, c)| {
+                let close = *c == ')' && !escaped;
+                escaped = v2 && *c == '\\' && !escaped;
+                close
+            });
+            if let Some((at, _)) = end {
+                rest = &url[at + 1..];
+                continue;
+            }
+        } else if matches!(ch, '*' | '_' | '[')
+            || (v2
+                && (matches!(ch, '~' | '|') || (ch == '>' && line_start) || rest.starts_with("![")))
+        {
+            rest = &rest[ch.len_utf8()..];
+            continue;
+        }
+        units += ch.len_utf16();
+        line_start = ch == '\n';
+        rest = &rest[ch.len_utf8()..];
+    }
+    units
+}
+
+pub fn fits_message(text: &str, style: TextStyle<'_>) -> bool {
+    if utf16_len(text) <= MAX_MESSAGE_CHARS {
+        return true;
+    }
+    let visible = match style {
+        TextStyle::Markdown => html_text_len(&markdown_to_html(text)),
+        TextStyle::Raw(mode) if mode.eq_ignore_ascii_case("HTML") => html_text_len(text),
+        TextStyle::Raw(mode) if mode.eq_ignore_ascii_case("MarkdownV2") => {
+            markdown_text_len(text, true)
+        }
+        TextStyle::Raw(mode) if mode.eq_ignore_ascii_case("Markdown") => {
+            markdown_text_len(text, false)
+        }
+        _ => return false,
+    };
+    visible <= MAX_MESSAGE_CHARS
 }
 
 /// Whether the text is inside a code fence after `text`, given whether it was
@@ -316,27 +456,31 @@ fn in_fence_after(text: &str, mut in_fence: bool) -> bool {
 
 fn marker_len(has_previous: bool, has_next: bool) -> usize {
     let prefix = if has_previous {
-        chars(CONTINUED_PREFIX)
+        utf16_len(CONTINUED_PREFIX)
     } else {
         0
     };
-    let suffix = if has_next { chars(CONTINUES_SUFFIX) } else { 0 };
+    let suffix = if has_next {
+        utf16_len(CONTINUES_SUFFIX)
+    } else {
+        0
+    };
     prefix + suffix
 }
 
 /// The length a raw piece has once its fence is reopened and closed.
 fn body_len(raw: &str, starts_in_fence: bool, has_next: bool) -> usize {
     let reopen = if starts_in_fence {
-        chars(FENCE_REOPEN)
+        utf16_len(FENCE_REOPEN)
     } else {
         0
     };
     let close = if has_next && in_fence_after(raw, starts_in_fence) {
-        chars(FENCE_CLOSE) + usize::from(!raw.ends_with('\n'))
+        utf16_len(FENCE_CLOSE) + usize::from(!raw.ends_with('\n'))
     } else {
         0
     };
-    reopen + chars(raw) + close
+    reopen + utf16_len(raw) + close
 }
 
 fn send_len(raw: &str, starts_in_fence: bool, has_previous: bool, has_next: bool) -> usize {
@@ -363,17 +507,17 @@ fn build_chunk(raw: &str, starts_in_fence: bool, has_next: bool) -> String {
 /// The most characters a piece that has a successor can take.
 fn max_nonfinal_chars(remaining: &str, starts_in_fence: bool, has_previous: bool) -> usize {
     let reopen = if starts_in_fence {
-        chars(FENCE_REOPEN)
+        utf16_len(FENCE_REOPEN)
     } else {
         0
     };
-    let upper = chars(remaining)
+    let upper = utf16_len(remaining)
         .saturating_sub(1)
         .min(MAX_MESSAGE_CHARS.saturating_sub(marker_len(has_previous, true) + reopen));
     (1..=upper)
         .rev()
         .find(|take| {
-            let end = byte_index_after_chars(remaining, *take);
+            let end = truncate_utf16(remaining, *take).len();
             send_len(&remaining[..end], starts_in_fence, has_previous, true) <= MAX_MESSAGE_CHARS
         })
         .unwrap_or(1)
@@ -395,7 +539,7 @@ fn preferred_split_end(
             && send_len(&remaining[..end], starts_in_fence, has_previous, true) <= MAX_MESSAGE_CHARS
     };
     if let Some(position) = window.rfind('\n') {
-        if chars(&window[..position]) >= max_take / 2 && fits(position + 1) {
+        if utf16_len(&window[..position]) >= max_take / 2 && fits(position + 1) {
             return position + 1;
         }
     }
@@ -410,7 +554,7 @@ fn preferred_split_end(
 /// Split text with no tables into pieces that fit one message each, leaving
 /// room for the continuation markers.
 fn split_plain(message: &str) -> Vec<String> {
-    if chars(message) <= MAX_MESSAGE_CHARS {
+    if utf16_len(message) <= MAX_MESSAGE_CHARS {
         return vec![message.to_string()];
     }
     let mut chunks = Vec::new();
@@ -423,7 +567,7 @@ fn split_plain(message: &str) -> Vec<String> {
             break;
         }
         let max_take = max_nonfinal_chars(remaining, in_fence, has_previous);
-        let hard_split = byte_index_after_chars(remaining, max_take);
+        let hard_split = truncate_utf16(remaining, max_take).len();
         let end = preferred_split_end(remaining, hard_split, max_take, in_fence, has_previous);
         let raw = &remaining[..end];
         chunks.push(build_chunk(raw, in_fence, true));
@@ -439,14 +583,14 @@ fn split_for_limit(text: &str, limit: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        if chars(rest) <= limit {
+        if utf16_len(rest) <= limit {
             chunks.push(rest.to_string());
             break;
         }
-        let hard = byte_index_after_chars(rest, limit);
+        let hard = truncate_utf16(rest, limit).len();
         let end = rest[..hard]
             .rfind('\n')
-            .filter(|position| chars(&rest[..*position]) >= limit / 2)
+            .filter(|position| utf16_len(&rest[..*position]) >= limit / 2)
             .map_or(hard, |position| position + 1);
         chunks.push(rest[..end].to_string());
         rest = &rest[end..];
@@ -472,14 +616,14 @@ fn table_header_and_rows(table: &str) -> Option<(&str, &str, Vec<&str>)> {
 /// row that still does not fit is split as plain text.
 fn split_table(table: &str, limit: usize) -> Vec<String> {
     let limit = limit.max(1);
-    if chars(table) <= limit {
+    if utf16_len(table) <= limit {
         return vec![table.to_string()];
     }
     let Some((header, separator, rows)) = table_header_and_rows(table) else {
         return split_for_limit(table, limit);
     };
     let prefix = format!("{header}\n{separator}\n");
-    if chars(&prefix) >= limit {
+    if utf16_len(&prefix) >= limit {
         return split_for_limit(table, limit);
     }
     let mut chunks = Vec::new();
@@ -487,11 +631,11 @@ fn split_table(table: &str, limit: usize) -> Vec<String> {
     let mut has_row = false;
     for row in rows {
         let row_line = format!("{row}\n");
-        if has_row && chars(&current) + chars(&row_line) > limit {
+        if has_row && utf16_len(&current) + utf16_len(&row_line) > limit {
             chunks.push(std::mem::replace(&mut current, prefix.clone()));
             has_row = false;
         }
-        if chars(&current) + chars(&row_line) <= limit {
+        if utf16_len(&current) + utf16_len(&row_line) <= limit {
             current.push_str(&row_line);
             has_row = true;
             continue;
@@ -510,7 +654,10 @@ fn split_table(table: &str, limit: usize) -> Vec<String> {
 /// chunk does not end inside a code block; otherwise start a new chunk.
 fn append_piece(chunks: &mut Vec<String>, part: String, limit: usize) {
     if let Some(last) = chunks.last_mut() {
-        if !last.is_empty() && !in_fence_after(last, false) && chars(last) + chars(&part) <= limit {
+        if !last.is_empty()
+            && !in_fence_after(last, false)
+            && utf16_len(last) + utf16_len(&part) <= limit
+        {
             last.push_str(&part);
             return;
         }
@@ -567,23 +714,11 @@ pub fn mark_chunk(chunk: &str, index: usize, total: usize) -> String {
     } else {
         format!("{CONTINUED_PREFIX}{chunk}{CONTINUES_SUFFIX}")
     };
-    if chars(&marked) > MAX_MESSAGE_CHARS {
+    if utf16_len(&marked) > MAX_MESSAGE_CHARS {
         chunk.to_string()
     } else {
         marked
     }
-}
-
-/// Cut `text` to at most `max_bytes`, on a character boundary.
-pub fn truncate_bytes(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 // ── Attachment markers ───────────────────────────────────────────────────────

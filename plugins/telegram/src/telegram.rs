@@ -11,18 +11,13 @@ use std::collections::VecDeque;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// Telegram's message limit, counted in characters like the built-in channel.
+/// Telegram's message limit, in UTF-16 code units of rendered text.
 pub const MAX_MESSAGE_CHARS: usize = 4096;
 /// The Bot API serves files up to 20 MB through `getFile`.
 pub const MAX_MEDIA_MB: u64 = 20;
 /// An album is delivered once no new member has arrived for this long and a
 /// later poll has completed.
 pub const ALBUM_SETTLE_MS: u64 = 700;
-/// Messages held for the host. Polling pauses while this many wait.
-pub const MAX_QUEUED_MESSAGES: usize = 256;
-/// Albums gathered at once; the oldest is delivered early past this.
-pub const MAX_PENDING_ALBUMS: usize = 32;
-
 /// How replies are streamed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -257,6 +252,8 @@ pub struct Attachment {
 /// A Telegram message mapped to the host's inbound-message fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inbound {
+    /// Telegram updates covered by handing this message to the host.
+    pub update_ids: Vec<i64>,
     pub id: String,
     pub sender: String,
     pub reply_target: String,
@@ -291,6 +288,9 @@ pub struct Message {
     pub message_id: i64,
     /// `media_group_id` when the message is part of an album.
     pub album: Option<String>,
+    /// At least one member must pass the mention gate to admit an album.
+    pub addressed: bool,
+    pub reply_to_bot: bool,
     /// The line that stands for the message's file in the content.
     pub marker: Option<String>,
     pub caption: Option<String>,
@@ -390,39 +390,34 @@ fn is_reply_to_bot(message: &Value, bot_id: Option<i64>) -> bool {
 /// The identities a sender can be matched by: username first, then id.
 pub fn identities(from: Option<&Value>) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(username) = from
+    if let Some(name) = from
         .and_then(|from| from.get("username"))
         .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
+        .map(str::trim)
+        .filter(|name| {
+            !name.is_empty()
+                && name.chars().all(is_username_char)
+                && !name.eq_ignore_ascii_case("unknown")
+        })
     {
-        out.push(username.to_string());
+        out.push(name.to_string());
     }
-    if let Some(id) = from.and_then(|from| from.get("id")).and_then(Value::as_i64) {
+    if let Some(id) = from
+        .and_then(|from| from.get("id"))
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+    {
         out.push(id.to_string());
     }
     out
 }
 
-fn sender_of(from: Option<&Value>, identity: SenderIdentity) -> String {
-    let username = from
-        .and_then(|from| from.get("username"))
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty() && *name != "unknown")
-        .map(str::to_string);
-    let id = from
-        .and_then(|from| from.get("id"))
-        .and_then(Value::as_i64)
-        .map(|id| id.to_string());
-    let chosen = match identity {
-        SenderIdentity::Username => username.or(id),
-        SenderIdentity::Id => id.or(username),
-    };
-    chosen.unwrap_or_else(|| "unknown".to_string())
-}
-
 /// Whether any of `identities` is on `allowlist`. `*` allows anyone; an
 /// entry matches after trimming, dropping a leading `@`, and ignoring case.
 pub fn is_user_allowed(identities: &[String], allowlist: &[String]) -> bool {
+    if identities.is_empty() {
+        return false;
+    }
     if allowlist.iter().any(|entry| entry.trim() == "*") {
         return true;
     }
@@ -603,7 +598,8 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
     if let Some(callback) = update.get("callback_query") {
         return parse_callback(callback).map_or(Parsed::Skip, Parsed::Callback);
     }
-    let Some(message) = update.get("message") else {
+    let (Some(update_id), Some(message)) = (update["update_id"].as_i64(), update.get("message"))
+    else {
         return Parsed::Skip;
     };
     let (Some(chat_id), Some(message_id)) = (
@@ -615,8 +611,15 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
     ) else {
         return Parsed::Skip;
     };
-    let from = message.get("from");
-    if !cfg.allowed_users.is_empty() && !is_user_allowed(&identities(from), &cfg.allowed_users) {
+    let ids = identities(message.get("from"));
+    let sender = match cfg.sender_identity {
+        SenderIdentity::Username => ids.first(),
+        SenderIdentity::Id => ids.last(),
+    };
+    let Some(sender) = sender else {
+        return Parsed::Skip;
+    };
+    if !cfg.allowed_users.is_empty() && !is_user_allowed(&ids, &cfg.allowed_users) {
         return Parsed::Skip;
     }
 
@@ -655,19 +658,20 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
         }
     }
 
-    if cfg.mention_only && is_group(message) {
+    let reply_to_bot = is_reply_to_bot(message, bot.id);
+    let addressed = if cfg.mention_only && is_group(message) {
         let Some(username) = bot.username.as_deref() else {
             return Parsed::NeedsUsername;
         };
-        // Media must carry a caption: one that mentions the bot, or any
-        // caption on a reply to the bot.
-        let addressed = text.or(caption).is_some_and(|words| {
-            contains_bot_mention(words, username) || is_reply_to_bot(message, bot.id)
-        });
-        if !addressed {
+        let words = text.or(caption);
+        let mentioned = words.is_some_and(|words| contains_bot_mention(words, username));
+        if album.is_none() && !(mentioned || (reply_to_bot && words.is_some())) {
             return Parsed::Skip;
         }
-    }
+        mentioned
+    } else {
+        true
+    };
 
     let thread = topic_thread_id(message);
     let reply_target = match thread {
@@ -691,7 +695,8 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
     };
     let inbound = Inbound {
         id: message_key(chat_id, message_id),
-        sender: sender_of(from, cfg.sender_identity),
+        sender: sender.clone(),
+        update_ids: vec![update_id],
         reply_target,
         content: context.apply(body),
         timestamp: message
@@ -708,6 +713,8 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
         chat_id,
         message_id,
         album,
+        addressed,
+        reply_to_bot,
         marker,
         caption: caption.map(str::to_string),
         context,
@@ -790,6 +797,7 @@ pub fn extract_updates(result: &Value) -> Vec<(i64, &Value)> {
 
 struct AlbumMember {
     message_id: i64,
+    reply_to_bot: bool,
     marker: Option<String>,
     caption: Option<String>,
     media: Vec<MediaRef>,
@@ -802,9 +810,24 @@ struct Album {
     first: Inbound,
     context: Context,
     members: Vec<AlbumMember>,
+    addressed: bool,
     last_member_ms: u64,
     /// Polls completed since the last member arrived.
     polls_since: u32,
+}
+
+impl Album {
+    fn admitted(&self) -> bool {
+        let anchor = self
+            .members
+            .iter()
+            .filter(|m| !m.media.is_empty())
+            .min_by_key(|m| m.message_id);
+        anchor.is_some_and(|first| {
+            self.addressed
+                || (first.reply_to_bot && self.members.iter().any(|m| m.caption.is_some()))
+        })
+    }
 }
 
 /// Messages waiting for the host, and albums still gathering their members.
@@ -812,6 +835,8 @@ struct Album {
 pub struct Inbox {
     ready: VecDeque<Inbound>,
     albums: Vec<Album>,
+    /// Later messages in a chat whose earlier album is still gathering.
+    held: Vec<(i64, Inbound)>,
 }
 
 impl Inbox {
@@ -828,16 +853,26 @@ impl Inbox {
         !self.albums.is_empty()
     }
 
-    /// Whether there is room to read more from Telegram.
-    pub fn has_room(&self) -> bool {
-        self.ready.len() < MAX_QUEUED_MESSAGES
+    pub fn next_album_check(&self) -> Option<u64> {
+        self.albums
+            .iter()
+            .map(|album| album.last_member_ms.saturating_add(ALBUM_SETTLE_MS))
+            .min()
     }
 
     /// Take in one message. A message outside an album is ready at once; an
     /// album member waits with the rest of its album.
     pub fn accept(&mut self, message: Message, now_ms: u64) {
         let Some(group) = message.album else {
-            self.ready.push_back(message.inbound);
+            if self
+                .albums
+                .iter()
+                .any(|album| album.chat_id == message.chat_id)
+            {
+                self.held.push((message.chat_id, message.inbound));
+            } else {
+                self.ready.push_back(message.inbound);
+            }
             return;
         };
         // Members of one album share the chat, the topic and the sender.
@@ -847,11 +882,14 @@ impl Inbox {
         );
         let member = AlbumMember {
             message_id: message.message_id,
+            reply_to_bot: message.reply_to_bot,
             marker: message.marker,
             caption: message.caption,
             media: message.inbound.media.clone(),
         };
         if let Some(album) = self.albums.iter_mut().find(|album| album.key == key) {
+            album.first.update_ids.extend(message.inbound.update_ids);
+            album.addressed |= message.addressed;
             if album
                 .members
                 .iter()
@@ -863,23 +901,21 @@ impl Inbox {
             }
             return;
         }
-        if self.albums.len() >= MAX_PENDING_ALBUMS {
-            let oldest = self.albums.remove(0);
-            self.ready.push_back(finish_album(oldest));
-        }
         self.albums.push(Album {
             key,
             chat_id: message.chat_id,
             first: message.inbound,
             context: message.context,
             members: vec![member],
+            addressed: message.addressed,
             last_member_ms: now_ms,
             polls_since: 0,
         });
     }
 
     /// Note a completed poll and move settled albums to the ready queue.
-    pub fn settle(&mut self, now_ms: u64) {
+    pub fn settle(&mut self, now_ms: u64, full_page_first: Option<i64>) -> Vec<i64> {
+        let mut skipped = Vec::new();
         let mut index = 0;
         while index < self.albums.len() {
             let album = &mut self.albums[index];
@@ -887,13 +923,31 @@ impl Inbox {
             // The poll that brought the last member does not count.
             let settled = album.polls_since >= 2
                 && now_ms.saturating_sub(album.last_member_ms) >= ALBUM_SETTLE_MS;
-            if settled {
+            // A full page may hide siblings. Release older work and see the
+            // page starting at this album before deciding it is complete.
+            let obscured = full_page_first.is_some_and(|first| first < album.first.update_ids[0]);
+            if settled && !obscured {
                 let album = self.albums.remove(index);
-                self.ready.push_back(finish_album(album));
+                if album.admitted() {
+                    self.held.push((album.chat_id, finish_album(album)));
+                } else {
+                    skipped.extend(album.first.update_ids);
+                }
             } else {
                 index += 1;
             }
         }
+        self.held.sort_by_key(|(_, inbound)| inbound.update_ids[0]);
+        for (chat, inbound) in std::mem::take(&mut self.held) {
+            if self.albums.iter().any(|album| {
+                album.chat_id == chat && album.first.update_ids[0] < inbound.update_ids[0]
+            }) {
+                self.held.push((chat, inbound));
+            } else {
+                self.ready.push_back(inbound);
+            }
+        }
+        skipped
     }
 
     /// The next message for the host.

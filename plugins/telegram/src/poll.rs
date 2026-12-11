@@ -6,6 +6,8 @@
 //! when Telegram refuses the token, and keeps the outcome so the health
 //! check can answer without a request.
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Value};
 
 use crate::api::ApiReply;
@@ -113,8 +115,10 @@ pub enum Health {
 /// The polling state of one instance.
 #[derive(Debug, Clone)]
 pub struct Poller {
-    /// The `offset` of the next request: one past the last update received.
+    /// One past the last delivered or deliberately skipped prefix.
     offset: i64,
+    /// Observed update IDs in Telegram order. A completed later ID waits for older work.
+    pending: BTreeMap<i64, bool>,
     /// Nothing is requested before this time.
     next_at_ms: u64,
     backoff_ms: u64,
@@ -133,6 +137,7 @@ impl Default for Poller {
     fn default() -> Self {
         Self {
             offset: 0,
+            pending: BTreeMap::new(),
             next_at_ms: 0,
             backoff_ms: BACKOFF_FLOOR_MS,
             park_delay_ms: PARK_FIRST_PROBE_MS,
@@ -159,10 +164,17 @@ impl Poller {
         }
     }
 
+    /// A held offset makes Telegram return the same album immediately.
+    /// Ask for its settlement witness when the quiet period has elapsed.
+    pub fn wait_for_album(&mut self, quiet_at: u64) {
+        self.next_at_ms = self.next_at_ms.max(quiet_at);
+    }
+
     /// The old credential's outage says nothing about the replacement.
     pub fn retry_with_new_token(&mut self) {
         *self = Self {
             offset: self.offset,
+            pending: std::mem::take(&mut self.pending),
             ..Self::default()
         };
     }
@@ -174,6 +186,20 @@ impl Poller {
 
     pub fn offset(&self) -> i64 {
         self.offset
+    }
+
+    pub fn page_full(&self) -> bool {
+        self.pending.len() >= POLL_LIMIT as usize
+    }
+
+    pub fn complete(&mut self, id: i64) {
+        if let Some(done) = self.pending.get_mut(&id) {
+            *done = true;
+        }
+        while let Some((&first, true)) = self.pending.first_key_value() {
+            self.offset = first.saturating_add(1);
+            self.pending.pop_first();
+        }
     }
 
     /// What the last request failed with, if it failed.
@@ -215,11 +241,16 @@ impl Poller {
         self.answered = true;
         let (trouble, code, detail, retry_after) = match answer {
             Ok(reply) if reply.ok() => {
-                let updates =
+                let mut updates =
                     crate::telegram::extract_updates(reply.result().unwrap_or(&Value::Null));
-                if let Some(last) = updates.iter().map(|(id, _)| *id).max() {
-                    self.offset = self.offset.max(last.saturating_add(1));
-                }
+                updates.sort_by_key(|(id, _)| *id);
+                updates.retain(|(id, _)| {
+                    if *id < self.offset || self.page_full() || self.pending.contains_key(id) {
+                        return false;
+                    }
+                    self.pending.insert(*id, false);
+                    true
+                });
                 self.next_at_ms = if updates.is_empty() {
                     now_ms.saturating_add(interval_ms)
                 } else {

@@ -99,7 +99,7 @@ pub fn parse_callback_data(data: &str) -> Option<(&str, Option<Decision>)> {
 /// The entries that name people, without the "anyone" wildcard.
 fn named(list: &[String]) -> Vec<String> {
     list.iter()
-        .filter(|entry| entry.trim() != "*")
+        .filter(|entry| !entry.trim().is_empty() && entry.trim() != "*")
         .cloned()
         .collect()
 }
@@ -111,7 +111,12 @@ fn named(list: &[String]) -> Vec<String> {
 /// list of its own: `approvers`, or failing that the named `allowed_users`.
 /// A private chat needs neither: only its one user can press the button.
 pub fn check_chat(cfg: &TelegramConfig, chat_id: i64) -> Result<(), String> {
-    if chat_id > 0 || !cfg.approvers.is_empty() || !named(&cfg.allowed_users).is_empty() {
+    let list = if cfg.approvers.is_empty() {
+        &cfg.allowed_users
+    } else {
+        &cfg.approvers
+    };
+    if chat_id > 0 || !named(list).is_empty() {
         return Ok(());
     }
     Err(
@@ -135,7 +140,13 @@ pub fn may_decide(cfg: &TelegramConfig, callback: &Callback, prompt_chat: i64) -
     let mut identities = vec![from_id.to_string()];
     identities.extend(callback.from_username.clone());
     if !cfg.approvers.is_empty() {
-        return is_user_allowed(&identities, &cfg.approvers);
+        if prompt_chat > 0
+            && from_id == prompt_chat
+            && cfg.approvers.iter().any(|entry| entry.trim() == "*")
+        {
+            return true;
+        }
+        return is_user_allowed(&identities, &named(&cfg.approvers));
     }
     let allowed = named(&cfg.allowed_users);
     if !allowed.is_empty() {

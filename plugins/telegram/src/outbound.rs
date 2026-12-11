@@ -14,8 +14,8 @@ use crate::api::{
     ReceiveCall,
 };
 use crate::format::{
-    mark_chunk, markdown_to_html, parse_attachment_markers, parse_url_only_attachment,
-    split_message, truncate_bytes, FileKind, UrlAttachment,
+    fits_message, mark_chunk, markdown_to_html, parse_attachment_markers,
+    parse_url_only_attachment, split_message, truncate_utf16, FileKind, UrlAttachment,
 };
 use crate::telegram::{
     parse_message_id, split_recipient, Attachment, MediaRef, TextStyle, MAX_MESSAGE_CHARS,
@@ -33,7 +33,7 @@ pub const RATE_LIMIT_RETRIES: u32 = 2;
 pub const MAX_INLINE_WAIT_MS: u64 = 10_000;
 /// The text of a draft before the reply has any.
 pub const DRAFT_PLACEHOLDER: &str = "...";
-/// Chats whose last draft edit is remembered.
+/// Draft edit times kept per instance.
 const MAX_TRACKED_DRAFTS: usize = 256;
 /// The error a download gives for a file over the size it was allowed.
 pub const TOO_LARGE: &str = "larger than the limit";
@@ -97,10 +97,13 @@ fn post<A: BotApi>(
     loop {
         let reply = call_retrying(api, method, body)
             .map_err(|error| format!("telegram {method} failed ({error})"))?;
-        if reply.accepted() {
+        if reply.ok() {
             return Ok(Posted::Sent);
         }
-        let Some(wait_secs) = reply.retry_after_secs() else {
+        let Some(wait_secs) = reply
+            .retry_after_secs()
+            .filter(|_| reply.refusal_code() == Some(429))
+        else {
             return Ok(Posted::Failed(reply));
         };
         let wait_ms = wait_secs.saturating_mul(1_000);
@@ -128,7 +131,7 @@ fn progress(sent: usize, total: usize) -> String {
 ///
 /// Each part is first sent formatted (`style`); if Telegram refuses the
 /// formatting it is sent again as plain text. A part counts as delivered on
-/// a 2xx answer.
+/// a complete successful Bot API answer.
 pub fn send_text<A: BotApi>(
     api: &mut A,
     style: TextStyle<'_>,
@@ -139,7 +142,11 @@ pub fn send_text<A: BotApi>(
     if text.trim().is_empty() {
         return Err("telegram: the message is empty".to_string());
     }
-    let chunks = split_message(text);
+    let chunks = if fits_message(text, style) {
+        vec![text.to_string()]
+    } else {
+        split_message(text)
+    };
     let total = chunks.len();
     for (index, chunk) in chunks.iter().enumerate() {
         if !within_budget(api, started_ms, CALL_BUDGET_MS) {
@@ -163,14 +170,14 @@ pub fn send_text<A: BotApi>(
                 Posted::RateLimited(reply) => {
                     return Err(format!(
                         "telegram sendMessage rate limited ({}){}",
-                        reply.summary(),
+                        reply.send_failure(),
                         progress(index, total)
                     ));
                 }
-                Posted::Failed(reply) if reply.access_refused() => {
+                Posted::Failed(reply) if !reply.formatting_refused() => {
                     return Err(format!(
                         "telegram sendMessage failed ({}){}",
-                        reply.summary(),
+                        reply.send_failure(),
                         progress(index, total)
                     ));
                 }
@@ -178,6 +185,11 @@ pub fn send_text<A: BotApi>(
             }
         }
         if !sent {
+            if refused.is_some() && !fits_message(&marked, TextStyle::Plain) {
+                send_text(api, TextStyle::Plain, target, &marked, started_ms)
+                    .map_err(|error| format!("{error}{}", progress(index, total)))?;
+                continue;
+            }
             match post(
                 api,
                 "sendMessage",
@@ -190,16 +202,20 @@ pub fn send_text<A: BotApi>(
                 Posted::RateLimited(reply) => {
                     return Err(format!(
                         "telegram sendMessage rate limited ({}){}",
-                        reply.summary(),
+                        reply.send_failure(),
                         progress(index, total)
                     ));
                 }
                 Posted::Failed(reply) => {
                     let detail = match refused {
                         Some(first) => {
-                            format!("formatted {}; plain {}", first.summary(), reply.summary())
+                            format!(
+                                "formatted {}; plain {}",
+                                first.summary(),
+                                reply.send_failure()
+                            )
                         }
-                        None => reply.summary(),
+                        None => reply.send_failure(),
                     };
                     return Err(format!(
                         "telegram sendMessage failed ({detail}){}",
@@ -226,10 +242,17 @@ fn send_url_attachment<A: BotApi>(
 ) -> Result<(), String> {
     let mut body = target.body();
     body[attachment.kind.field()] = json!(attachment.url);
-    let delivered =
-        call_retrying(api, attachment.kind.method(), &body).is_ok_and(|reply| reply.accepted());
-    if delivered {
+    let method = attachment.kind.method();
+    let reply = call_retrying(api, method, &body)
+        .map_err(|error| format!("telegram {method} failed ({error})"))?;
+    if reply.ok() {
         return Ok(());
+    }
+    if !reply.file_url_refused() {
+        return Err(format!(
+            "telegram {method} failed ({})",
+            reply.send_failure()
+        ));
     }
     let link = format!("{}: {}", attachment.kind.label(), attachment.url);
     send_text(api, style, target, &link, started_ms)
@@ -257,15 +280,44 @@ fn send_file<A: BotApi>(api: &mut A, target: &Target<'_>, file: &Attachment) -> 
     };
     let reply = upload_retrying(api, kind.method(), &fields, &part)
         .map_err(|error| format!("telegram {} failed ({error})", kind.method()))?;
-    if reply.accepted() {
+    if reply.ok() {
         Ok(())
     } else {
         Err(format!(
             "telegram {} failed ({})",
             kind.method(),
-            reply.summary()
+            reply.send_failure()
         ))
     }
+}
+
+/// A standalone file URL and an explicit attachment marker use the same
+/// delivery path, including when they replace a streaming draft.
+fn reply_parts(content: &str) -> (String, Vec<UrlAttachment>) {
+    let (text, markers) = parse_attachment_markers(content);
+    if markers.is_empty() {
+        if let Some(file) = parse_url_only_attachment(content) {
+            return (String::new(), vec![file]);
+        }
+    }
+    (text, markers)
+}
+
+fn send_parts(
+    api: &mut impl BotApi,
+    style: TextStyle<'_>,
+    target: &Target<'_>,
+    text: &str,
+    urls: &[UrlAttachment],
+    started_ms: u64,
+) -> Result<(), String> {
+    if !text.trim().is_empty() || urls.is_empty() {
+        send_text(api, style, target, text, started_ms)?;
+    }
+    for file in urls {
+        send_url_attachment(api, style, target, file, started_ms)?;
+    }
+    Ok(())
 }
 
 /// Deliver one reply: its text, the files its `[KIND:url]` markers name, and
@@ -279,18 +331,9 @@ pub fn deliver<A: BotApi>(
 ) -> Result<(), String> {
     let target = Target::parse(recipient)?;
     let started_ms = api.now_ms();
-    let (text, markers) = parse_attachment_markers(content);
-    if !markers.is_empty() {
-        if !text.is_empty() {
-            send_text(api, style, &target, &text, started_ms)?;
-        }
-        for attachment in &markers {
-            send_url_attachment(api, style, &target, attachment, started_ms)?;
-        }
-    } else if let Some(attachment) = parse_url_only_attachment(content) {
-        send_url_attachment(api, style, &target, &attachment, started_ms)?;
-    } else if !content.trim().is_empty() || files.is_empty() {
-        send_text(api, style, &target, content, started_ms)?;
+    let (text, urls) = reply_parts(content);
+    if !text.trim().is_empty() || !urls.is_empty() || files.is_empty() {
+        send_parts(api, style, &target, &text, &urls, started_ms)?;
     }
     for file in files {
         send_file(api, &target, file)?;
@@ -300,30 +343,31 @@ pub fn deliver<A: BotApi>(
 
 // ── Drafts ───────────────────────────────────────────────────────────────────
 
-/// When each chat's draft was last edited, to space the edits.
+/// Message IDs are scoped to a chat. Two drafts there can be edited independently.
 #[derive(Debug, Default)]
 pub struct Drafts {
-    last_edit_ms: Vec<(String, u64)>,
+    last_edit_ms: Vec<(String, i64, u64)>,
 }
 
 impl Drafts {
-    fn last(&self, chat: &str) -> Option<u64> {
+    fn last(&self, chat: &str, id: i64) -> Option<u64> {
         self.last_edit_ms
             .iter()
-            .find(|(known, _)| known == chat)
-            .map(|(_, at)| *at)
+            .find(|(known, message, _)| known == chat && *message == id)
+            .map(|(_, _, at)| *at)
     }
 
-    fn touch(&mut self, chat: &str, now_ms: u64) {
-        self.forget(chat);
+    fn touch(&mut self, chat: &str, id: i64, now: u64) {
+        self.forget(chat, id);
         if self.last_edit_ms.len() >= MAX_TRACKED_DRAFTS {
             self.last_edit_ms.remove(0);
         }
-        self.last_edit_ms.push((chat.to_string(), now_ms));
+        self.last_edit_ms.push((chat.to_string(), id, now));
     }
 
-    fn forget(&mut self, chat: &str) {
-        self.last_edit_ms.retain(|(known, _)| known != chat);
+    fn forget(&mut self, chat: &str, id: i64) {
+        self.last_edit_ms
+            .retain(|(known, message, _)| known != chat || *message != id);
     }
 }
 
@@ -331,12 +375,21 @@ fn delete_message<A: BotApi>(
     api: &mut A,
     target: &Target<'_>,
     message_id: i64,
-) -> Result<ApiReply, String> {
-    call_retrying(
+) -> Result<(), String> {
+    let reply = call_retrying(
         api,
         "deleteMessage",
         &json!({ "chat_id": target.chat, "message_id": message_id }),
     )
+    .map_err(|error| format!("telegram deleteMessage failed ({error})"))?;
+    if reply.ok() || reply.already_deleted() {
+        Ok(())
+    } else {
+        Err(format!(
+            "telegram deleteMessage failed ({})",
+            reply.send_failure()
+        ))
+    }
 }
 
 /// Post the message a streamed reply is written into. Returns its id.
@@ -355,26 +408,26 @@ pub fn send_draft<A: BotApi>(
     let reply = call_retrying(
         api,
         "sendMessage",
-        &text_body(&target, truncate_bytes(text, MAX_MESSAGE_CHARS), None),
+        &text_body(&target, truncate_utf16(text, MAX_MESSAGE_CHARS), None),
     )
     .map_err(|error| format!("telegram sendMessage (draft) failed ({error})"))?;
-    if !reply.accepted() {
+    if !reply.ok() {
         return Err(format!(
             "telegram sendMessage (draft) failed ({})",
-            reply.summary()
+            reply.send_failure()
         ));
     }
-    drafts.touch(target.chat, api.now_ms());
-    Ok(reply
+    let id = reply
         .result()
-        .and_then(|result| result.get("message_id"))
-        .and_then(Value::as_i64)
-        .map(|id| id.to_string()))
+        .and_then(|result| result["message_id"].as_i64())
+        .ok_or("telegram sendMessage (draft) returned no message id")?;
+    drafts.touch(target.chat, id, api.now_ms());
+    Ok(Some(id.to_string()))
 }
 
 /// Replace a draft's text with the reply so far. The host sends every
 /// streamed piece; an edit goes out at most once per `interval_ms` for a
-/// chat, and a skipped one loses nothing because the next call carries the
+/// draft, and a skipped one loses nothing because the next call carries the
 /// whole text again.
 pub fn update_draft<A: BotApi>(
     api: &mut A,
@@ -386,27 +439,33 @@ pub fn update_draft<A: BotApi>(
 ) -> Result<(), String> {
     let target = Target::parse(recipient)?;
     let now = api.now_ms();
+    let Ok(message_id) = message_id.parse::<i64>() else {
+        return Ok(());
+    };
     if drafts
-        .last(target.chat)
+        .last(target.chat, message_id)
         .is_some_and(|last| now.saturating_sub(last) < interval_ms)
     {
         return Ok(());
     }
-    let Ok(message_id) = message_id.parse::<i64>() else {
-        return Ok(());
-    };
-    let text = truncate_bytes(text, MAX_MESSAGE_CHARS);
+    let text = truncate_utf16(text, MAX_MESSAGE_CHARS);
     if text.trim().is_empty() {
         return Ok(());
     }
-    let reply = api.call(
-        "editMessageText",
-        &json!({ "chat_id": target.chat, "message_id": message_id, "text": text }),
-    )?;
-    // A refused edit, such as "message is not modified", is not an error
-    // mid-stream: the next one replaces it.
-    if reply.accepted() {
-        drafts.touch(target.chat, api.now_ms());
+    let reply = api
+        .call(
+            "editMessageText",
+            &json!({ "chat_id": target.chat, "message_id": message_id, "text": text }),
+        )
+        .map_err(crate::api::send_transport_error)
+        .map_err(|error| format!("telegram editMessageText failed ({error})"))?;
+    if reply.ok() {
+        drafts.touch(target.chat, message_id, api.now_ms());
+    } else if !reply.not_modified() {
+        return Err(format!(
+            "telegram editMessageText failed ({})",
+            reply.send_failure()
+        ));
     }
     Ok(())
 }
@@ -427,52 +486,47 @@ pub fn finalize_draft<A: BotApi>(
 ) -> Result<(), String> {
     let target = Target::parse(recipient)?;
     let started_ms = api.now_ms();
-    drafts.forget(target.chat);
-    let draft_id = message_id.parse::<i64>().ok();
-    let (clean, markers) = parse_attachment_markers(text);
-
-    if !markers.is_empty() {
-        if let Some(id) = draft_id {
-            let _ = delete_message(api, &target, id);
-        }
-        if !clean.is_empty() {
-            send_text(api, style, &target, &clean, started_ms)?;
-        }
-        for attachment in &markers {
-            send_url_attachment(api, style, &target, attachment, started_ms)?;
-        }
-        return Ok(());
-    }
-    let Some(draft_id) = draft_id else {
-        return send_text(api, style, &target, text, started_ms);
+    let (clean, urls) = reply_parts(text);
+    let Ok(draft_id) = message_id.parse::<i64>() else {
+        return send_parts(api, style, &target, &clean, &urls, started_ms);
     };
-    if text.len() > MAX_MESSAGE_CHARS {
-        let _ = delete_message(api, &target, draft_id);
-        return send_text(api, style, &target, text, started_ms);
+    drafts.forget(target.chat, draft_id);
+    if !urls.is_empty() || !fits_message(text, style) {
+        delete_message(api, &target, draft_id)?;
+        return send_parts(api, style, &target, &clean, &urls, started_ms);
     }
 
-    let edit = |api: &mut A, text: &str, parse_mode: Option<&str>| {
+    let edit = |api: &mut A, text: &str, mode: Option<&str>| {
         let mut body = json!({ "chat_id": target.chat, "message_id": draft_id, "text": text });
-        if let Some(mode) = parse_mode {
+        if let Some(mode) = mode {
             body["parse_mode"] = json!(mode);
         }
         call_retrying(api, "editMessageText", &body)
-            .is_ok_and(|reply| reply.ok() || reply.not_modified())
+            .map_err(|error| format!("telegram editMessageText failed ({error})"))
     };
-    let formatted = match style {
-        TextStyle::Markdown => edit(api, &markdown_to_html(text), Some("HTML")),
-        TextStyle::Raw(mode) => edit(api, text, Some(mode)),
-        TextStyle::Plain => false,
+    let mut reply = match style {
+        TextStyle::Markdown => edit(api, &markdown_to_html(text), Some("HTML"))?,
+        TextStyle::Raw(mode) => edit(api, text, Some(mode))?,
+        TextStyle::Plain => edit(api, text, None)?,
     };
-    if formatted || edit(api, text, None) {
+    if style != TextStyle::Plain && reply.formatting_refused() {
+        if !fits_message(text, TextStyle::Plain) {
+            delete_message(api, &target, draft_id)?;
+            return send_text(api, TextStyle::Plain, &target, text, started_ms);
+        }
+        reply = edit(api, text, None)?;
+    }
+    if reply.ok() || reply.not_modified() {
         return Ok(());
     }
-    match delete_message(api, &target, draft_id) {
-        Ok(reply) if reply.accepted() => send_text(api, style, &target, text, started_ms),
-        // The draft is still there and may already show the reply.
-        Ok(_) => Ok(()),
-        Err(error) => Err(format!("telegram: could not finish the draft ({error})")),
+    if !reply.cannot_edit() {
+        return Err(format!(
+            "telegram editMessageText failed ({})",
+            reply.send_failure()
+        ));
     }
+    delete_message(api, &target, draft_id)?;
+    send_text(api, style, &target, text, started_ms)
 }
 
 /// Remove a draft that will not be finished.
@@ -483,9 +537,9 @@ pub fn cancel_draft<A: BotApi>(
     message_id: &str,
 ) -> Result<(), String> {
     let target = Target::parse(recipient)?;
-    drafts.forget(target.chat);
     if let Ok(message_id) = message_id.parse::<i64>() {
-        let _ = delete_message(api, &target, message_id);
+        delete_message(api, &target, message_id)?;
+        drafts.forget(target.chat, message_id);
     }
     Ok(())
 }
@@ -524,7 +578,7 @@ fn set_reaction<A: BotApi>(
     } else {
         Err(format!(
             "telegram setMessageReaction failed ({})",
-            reply.summary()
+            reply.send_failure()
         ))
     }
 }
@@ -566,10 +620,10 @@ pub fn remove_reaction<A: BotApi>(
 }
 
 /// The commands the host handles on every channel.
-pub fn register_commands() -> ReceiveCall {
-    ReceiveCall::new(
+pub fn register_commands(api: &mut impl BotApi) -> Pending<ApiReply> {
+    api.begin(
         "setMyCommands",
-        json!({ "commands": [
+        &json!({ "commands": [
             { "command": "new", "description": "Start a new conversation session" },
             { "command": "clear", "description": "Clear this conversation session" },
             { "command": "stop", "description": "Cancel the current in-flight task" },
@@ -579,7 +633,7 @@ pub fn register_commands() -> ReceiveCall {
 
 pub fn username(reply: ApiReply) -> Result<String, String> {
     if !reply.ok() {
-        return Err(reply.summary());
+        return Err(reply.send_failure());
     }
     reply
         .result()
@@ -630,12 +684,14 @@ impl Fetch {
             let reply = std::task::ready!(call.step(api)).map_err(FetchError::Transient)?;
             let Some(path) = reply
                 .result()
+                .filter(|_| reply.ok())
                 .and_then(|r| r.get("file_path"))
                 .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
             else {
-                return Poll::Ready(Err(match reply.error_code() {
-                    400 | 403 => FetchError::Permanent(reply.summary()),
-                    _ => FetchError::Transient(reply.summary()),
+                return Poll::Ready(Err(match reply.refusal_code() {
+                    Some(400 | 403) => FetchError::Permanent(reply.send_failure()),
+                    _ => FetchError::Transient(reply.send_failure()),
                 }));
             };
             *self = Self::Download(api.download(path, max_bytes));

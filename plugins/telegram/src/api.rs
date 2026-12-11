@@ -23,14 +23,18 @@ pub struct ApiReply {
 }
 
 impl ApiReply {
-    /// A 2xx status. The built-in channel judges a send by this alone.
-    pub fn accepted(&self) -> bool {
-        (200..300).contains(&self.status)
+    /// Only a complete body can provide evidence that Telegram accepted a send.
+    pub fn from_http(status: u16, bytes: &[u8], complete: bool, over_limit: bool) -> Self {
+        let body = if complete && !over_limit {
+            serde_json::from_slice(bytes).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        Self { status, body }
     }
 
-    /// A 2xx status and `ok: true` in the envelope.
     pub fn ok(&self) -> bool {
-        self.accepted() && self.body.get("ok").and_then(Value::as_bool) == Some(true)
+        (200..300).contains(&self.status) && self.body["ok"].as_bool() == Some(true)
     }
 
     pub fn result(&self) -> Option<&Value> {
@@ -45,9 +49,69 @@ impl ApiReply {
             .unwrap_or(i64::from(self.status))
     }
 
-    /// Removing formatting cannot fix an invalid token or a blocked bot.
-    pub fn access_refused(&self) -> bool {
-        matches!(self.error_code(), 401 | 403) || matches!(self.status, 401 | 403)
+    pub fn refusal_code(&self) -> Option<i64> {
+        let code = self.body["error_code"].as_i64()?;
+        (self.body["ok"].as_bool() == Some(false)
+            && ((200..300).contains(&self.status) || i64::from(self.status) == code))
+            .then_some(code)
+    }
+
+    fn bad_request_mentions(&self, reasons: &[&str]) -> bool {
+        self.refusal_code() == Some(400)
+            && self.body["description"].as_str().is_some_and(|text| {
+                let text = text.to_ascii_lowercase();
+                reasons.iter().any(|&reason| text.contains(reason))
+            })
+    }
+
+    pub fn formatting_refused(&self) -> bool {
+        self.bad_request_mentions(&[
+            "parse entities",
+            "parse message text",
+            "unsupported parse mode",
+            "unsupported start tag",
+            "can't find end of the entity",
+            "is reserved and must be escaped",
+        ])
+    }
+
+    pub fn file_url_refused(&self) -> bool {
+        self.bad_request_mentions(&[
+            "failed to get http url content",
+            "wrong type of the web page content",
+            "wrong file identifier/http url",
+            "wrong http url",
+            "wrong file type",
+            "webpage_curl_failed",
+            "webpage_media_empty",
+            "image_process_failed",
+            "photo_invalid_dimensions",
+            "file is too big",
+        ])
+    }
+
+    pub fn cannot_edit(&self) -> bool {
+        self.bad_request_mentions(&[
+            "message to edit not found",
+            "message can't be edited",
+            "message cannot be edited",
+            "message_id_invalid",
+        ])
+    }
+
+    pub fn already_deleted(&self) -> bool {
+        self.bad_request_mentions(&["message to delete not found"])
+    }
+
+    pub fn send_failure(&self) -> String {
+        if self.body["ok"].as_bool() == Some(false) {
+            self.summary()
+        } else {
+            format!(
+                "HTTP {}, delivery unknown (no complete Bot API answer); request not repeated",
+                self.status
+            )
+        }
     }
 
     /// Telegram's `description`, bounded and with control characters removed.
@@ -80,10 +144,7 @@ impl ApiReply {
 
     /// Whether Telegram refused an edit because the text is already there.
     pub fn not_modified(&self) -> bool {
-        self.body
-            .get("description")
-            .and_then(Value::as_str)
-            .is_some_and(|text| text.contains("message is not modified"))
+        self.bad_request_mentions(&["message is not modified"])
     }
 
     /// The status and Telegram's reason, for an error returned to the host.
@@ -212,6 +273,15 @@ pub fn not_sent(error: &str) -> bool {
     )
 }
 
+/// Keep a connect-stage error distinct from a request whose result was lost.
+pub fn send_transport_error(error: String) -> String {
+    if not_sent(&error) || error == "out of time for this call" {
+        error
+    } else {
+        format!("{error}, delivery unknown; request not repeated")
+    }
+}
+
 /// Call a Bot API method, and once more if the first attempt never reached
 /// Telegram. Every request opens its own connection, and now and then one
 /// stalls before it is made.
@@ -227,6 +297,7 @@ pub fn call_retrying<A: BotApi>(
         }
         answer => answer,
     }
+    .map_err(send_transport_error)
 }
 
 /// One receive-side method, including the same single connect-stage retry
@@ -284,6 +355,7 @@ pub fn upload_retrying<A: BotApi>(
         }
         answer => answer,
     }
+    .map_err(send_transport_error)
 }
 
 // ── multipart/form-data ──────────────────────────────────────────────────────

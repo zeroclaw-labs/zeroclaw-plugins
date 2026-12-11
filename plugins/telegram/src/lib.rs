@@ -583,14 +583,12 @@ mod component {
                     &self.limits(limits)?,
                 )
             })?;
-            Ok(ApiReply {
-                status: answer.status,
-                body: if answer.complete && !answer.over_limit {
-                    serde_json::from_slice(&answer.body).unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                },
-            })
+            Ok(ApiReply::from_http(
+                answer.status,
+                &answer.body,
+                answer.complete,
+                answer.over_limit,
+            ))
         }
     }
 

@@ -2,8 +2,8 @@
 //! the host, fetch their files, and wait on an approval.
 //!
 //! The host runs one plugin call at a time and gives each one a deadline, so
-//! every method here does a bounded amount of work: one `getUpdates`, or one
-//! file, or one approval wait that ends well inside the deadline.
+//! the listener advances pending I/O between exports. An approval owns the
+//! instance until a decision, its configured timeout, or the host deadline.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -28,6 +28,8 @@ pub const APPROVAL_POLL_MS: u64 = 50;
 pub const MAX_FETCH_ATTEMPTS: u32 = 3;
 /// How long to wait before asking Telegram for the bot's username again.
 const USERNAME_RETRY_MS: u64 = 60_000;
+const COMMAND_RETRY_MS: u64 = 5_000;
+const MAX_COMMAND_ATTEMPTS: u32 = 3;
 
 /// Something worth a log record. The shim writes them; the core stays pure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,12 +53,9 @@ struct Waiting {
     id: String,
     chat_id: i64,
     tool_name: String,
+    message_id: i64,
+    deadline: u64,
     decision: Option<Decision>,
-}
-
-enum Effect {
-    Commands(ReceiveCall),
-    Toast(ReceiveCall),
 }
 
 /// The state one instance keeps between calls.
@@ -74,8 +73,11 @@ pub struct Session {
     server_wait_ms: u64,
     /// Identity lookup for a received batch that includes a gated group.
     lookup: Option<ReceiveCall>,
-    /// Command registration and answers to stale buttons run between exports.
-    effects: VecDeque<Effect>,
+    /// Callback notifications and card edits run between exports.
+    effects: VecDeque<ReceiveCall>,
+    commands: Option<Pending<ApiReply>>,
+    command_attempts: u32,
+    command_retry_at: Option<u64>,
     fetch: Option<Fetch>,
     commands_done: bool,
     username_retry_at_ms: u64,
@@ -123,7 +125,13 @@ impl Session {
     /// Check transport readiness before asking the host for config or secrets.
     /// A slow long poll costs only this check on an idle listener tick.
     pub fn needs_service(&mut self, now_ms: u64) -> bool {
-        if !self.effects.is_empty() || !self.inbox.is_empty() || self.answer.is_some() {
+        if !self.effects.is_empty()
+            || self.commands.is_some()
+            || !self.inbox.is_empty()
+            || self.answer.is_some()
+            || (self.command_retry_at.is_some_and(|at| at <= now_ms)
+                && self.poller.health(now_ms) == Health::Healthy)
+        {
             return true;
         }
         if self.updates.is_some() {
@@ -138,25 +146,29 @@ impl Session {
         api: &mut A,
         cfg: &TelegramConfig,
     ) -> Option<Inbound> {
-        self.advance_effect(api);
+        if let Some(effect) = self.effects.front_mut() {
+            if effect.step(api).is_ready() {
+                self.effects.pop_front();
+            }
+        }
         if self.inbox.is_empty() {
             if self.effects.is_empty() {
                 self.pump(api, cfg, None, None);
             }
-            // A message with files waits for the next call to fetch them.
-            let wants_files = cfg.download_media;
-            return if self.front_is(|front| !wants_files || front.media.is_empty()) {
-                self.take()
-            } else {
-                None
-            };
-        }
-        self.fetch_one(api, cfg);
-        if self.front_is(|front| front.media.is_empty()) {
-            self.take()
+            if self.front_is(|front| !cfg.download_media || front.media.is_empty()) {
+                return self.take();
+            }
         } else {
-            None
+            self.fetch_one(api, cfg);
+            if self.front_is(|front| front.media.is_empty()) {
+                return self.take();
+            }
         }
+        // A pending or failed registration must never gate the receive pump.
+        if self.inbox.is_empty() && !self.inbox.gathering() && self.lookup.is_none() {
+            self.advance_commands(api, cfg);
+        }
+        None
     }
 
     fn front_is(&mut self, test: impl FnOnce(&Inbound) -> bool) -> bool {
@@ -166,6 +178,9 @@ impl Session {
     fn take(&mut self) -> Option<Inbound> {
         self.fetch_attempts = 0;
         let mut inbound = self.inbox.pop()?;
+        for &id in &inbound.update_ids {
+            self.poller.complete(id);
+        }
         inbound.media.clear();
         Some(inbound)
     }
@@ -233,7 +248,7 @@ impl Session {
             if self.updates.is_none() {
                 // A prompt shares the update stream. It may skip the normal
                 // inter-request gap, but never a Telegram or transport backoff.
-                if !self.poller.due(now) || (waiting.is_none() && !self.inbox.has_room()) {
+                if !self.poller.due(now) {
                     return;
                 }
                 let mut timeout = self.poller.timeout_secs(self.inbox.gathering());
@@ -277,32 +292,43 @@ impl Session {
         } else {
             interval_ms
         };
+        // Use the page actually returned. A poll adopted from an approval
+        // can still contain older messages handed over while it was in flight.
+        let page_start = answer
+            .as_ref()
+            .ok()
+            .and_then(ApiReply::result)
+            .and_then(Value::as_array)
+            .filter(|batch| batch.len() >= crate::poll::POLL_LIMIT as usize)
+            .and_then(|batch| {
+                batch
+                    .iter()
+                    .filter_map(|update| update["update_id"].as_i64())
+                    .min()
+            });
         let (updates, notice) = self.poller.record(now, &answer, interval_ms);
         self.events.extend(notice.map(Event::Poll));
         let answered = self.poller.trouble().is_none();
-        for (_, update) in updates {
+        for (id, update) in updates {
             match parse_update(update, cfg, &self.bot) {
                 Parsed::Message(message) => self.inbox.accept(*message, now),
                 Parsed::Callback(callback) => {
                     self.on_callback(api, cfg, &callback, waiting.as_deref_mut());
+                    self.poller.complete(id);
                 }
-                Parsed::NeedsUsername | Parsed::Skip => {}
+                Parsed::NeedsUsername | Parsed::Skip => self.poller.complete(id),
             }
         }
         if !answered {
             return;
         }
-        self.inbox.settle(now);
-        if !self.commands_done {
-            // Once per instance; a failure is logged and not retried.
-            self.commands_done = true;
-            if cfg.register_commands {
-                self.effects
-                    .push_back(Effect::Commands(register_commands()));
-            }
+        for id in self.inbox.settle(now, page_start) {
+            self.poller.complete(id);
         }
         if waiting.is_none() {
-            self.advance_effect(api);
+            if let Some(quiet_at) = self.inbox.next_album_check() {
+                self.poller.wait_for_album(quiet_at);
+            }
         }
     }
 
@@ -357,25 +383,50 @@ impl Session {
         self.answer.is_some()
     }
 
-    fn advance_effect(&mut self, api: &mut impl BotApi) {
-        let Some(effect) = self.effects.front_mut() else {
+    fn advance_commands(&mut self, api: &mut impl BotApi, cfg: &TelegramConfig) {
+        if !cfg.register_commands {
+            self.commands = None;
+            self.command_retry_at = None;
             return;
-        };
-        let call = match effect {
-            Effect::Commands(call) | Effect::Toast(call) => call,
-        };
-        let Poll::Ready(result) = call.step(api) else {
-            return;
-        };
-        if matches!(effect, Effect::Commands(_)) {
-            let error = match result {
-                Ok(reply) if reply.accepted() => None,
-                Ok(reply) => Some(reply.summary()),
-                Err(error) => Some(error),
-            };
-            self.events.extend(error.map(Event::CommandsNotRegistered));
         }
-        self.effects.pop_front();
+        if self.commands.is_none() {
+            let now = api.now_ms();
+            if self.commands_done
+                || self.command_attempts >= MAX_COMMAND_ATTEMPTS
+                || self.command_retry_at.is_some_and(|at| now < at)
+                || self.poller.health(now) != Health::Healthy
+            {
+                return;
+            }
+            self.command_attempts += 1;
+            self.command_retry_at = None;
+        }
+        let request = self.commands.get_or_insert_with(|| register_commands(api));
+        let Poll::Ready(result) = inspect(request) else {
+            return;
+        };
+        self.commands = None;
+        let delay = match result {
+            Ok(reply) if reply.ok() => {
+                self.commands_done = true;
+                return;
+            }
+            Ok(reply) => {
+                self.events
+                    .push(Event::CommandsNotRegistered(reply.summary()));
+                reply
+                    .retry_after_secs()
+                    .unwrap_or_default()
+                    .saturating_mul(1000)
+            }
+            Err(error) => {
+                self.events.push(Event::CommandsNotRegistered(error));
+                0
+            }
+        };
+        if self.command_attempts < MAX_COMMAND_ATTEMPTS {
+            self.command_retry_at = Some(api.now_ms().saturating_add(delay.max(COMMAND_RETRY_MS)));
+        }
     }
 
     /// Answer a button press. Every press gets an answer, so Telegram stops
@@ -387,7 +438,9 @@ impl Session {
         callback: &Callback,
         waiting: Option<&mut Waiting>,
     ) {
-        let in_prompt = waiting.is_some();
+        let in_prompt = waiting
+            .as_ref()
+            .is_some_and(|w| w.decision.is_none() && api.now_ms() < w.deadline);
         let mut answer = |api: &mut A, text: Option<&str>| {
             let mut body = json!({ "callback_query_id": callback.id });
             if let Some(text) = text {
@@ -397,16 +450,14 @@ impl Session {
                 let _ = call_retrying(api, "answerCallbackQuery", &body);
             } else {
                 self.effects
-                    .push_back(Effect::Toast(ReceiveCall::new("answerCallbackQuery", body)));
+                    .push_back(ReceiveCall::new("answerCallbackQuery", body));
             }
         };
         let Some((id, decision)) = parse_callback_data(&callback.data) else {
             answer(api, None);
             return;
         };
-        let Some(waiting) =
-            waiting.filter(|waiting| waiting.id == id && waiting.decision.is_none())
-        else {
+        let Some(waiting) = waiting.filter(|waiting| waiting.id == id && in_prompt) else {
             answer(api, Some(ALREADY_RESOLVED));
             return;
         };
@@ -414,25 +465,33 @@ impl Session {
             answer(api, Some(UNKNOWN_ACTION));
             return;
         };
-        if !may_decide(cfg, callback, waiting.chat_id) {
+        if callback.message_id != Some(waiting.message_id)
+            || !may_decide(cfg, callback, waiting.chat_id)
+        {
             answer(api, Some(NOT_ACCEPTED));
             self.events.push(Event::ApprovalNotAccepted);
             return;
         }
-        waiting.decision = Some(decision);
-        answer(api, Some(decision.label()));
-        if let Some(message_id) = callback.message_id {
-            let _ = call_retrying(
-                api,
-                "editMessageText",
-                &json!({
-                    "chat_id": waiting.chat_id,
-                    "message_id": message_id,
-                    "text": resolved_text(decision, callback, &waiting.tool_name),
-                    "reply_markup": { "inline_keyboard": [] },
-                }),
-            );
+        if api.now_ms() >= waiting.deadline {
+            return;
         }
+        waiting.decision = Some(decision);
+        // Only a later export on this store proves that the host received our
+        // return. If it times out and discards us, no acceptance was shown.
+        self.effects.push_back(ReceiveCall::new(
+            "answerCallbackQuery",
+            json!({
+                "callback_query_id": callback.id, "text": decision.label(),
+            }),
+        ));
+        self.effects.push_back(ReceiveCall::new(
+            "editMessageText",
+            json!({
+                "chat_id": waiting.chat_id, "message_id": waiting.message_id,
+                "text": resolved_text(decision, callback, &waiting.tool_name),
+                "reply_markup": { "inline_keyboard": [] },
+            }),
+        ));
     }
 
     /// Ask the operator to approve a tool call and wait for a press.
@@ -472,35 +531,44 @@ impl Session {
         }
         let unsent = |error: String| format!("telegram sendMessage (approval) failed ({error})");
         let mut reply = call_retrying(api, "sendMessage", &body).map_err(unsent)?;
-        if !reply.accepted() && !reply.access_refused() {
+        if reply.formatting_refused() {
             body["text"] = json!(request.plain());
             if let Some(fields) = body.as_object_mut() {
                 fields.remove("parse_mode");
             }
             reply = call_retrying(api, "sendMessage", &body).map_err(unsent)?;
         }
-        if !reply.accepted() {
+        if !reply.ok() {
             return Err(format!(
                 "telegram sendMessage (approval) failed ({})",
-                reply.summary()
+                reply.send_failure()
             ));
         }
         let prompt_message_id = reply
             .result()
             .and_then(|result| result.get("message_id"))
-            .and_then(Value::as_i64);
+            .and_then(Value::as_i64)
+            .filter(|id| *id > 0)
+            .ok_or("telegram sendMessage (approval) returned no prompt message id")?;
 
+        let deadline = started.saturating_add(timeout_ms);
         let mut waiting = Waiting {
             id: approval_id.to_string(),
             chat_id,
             tool_name: request.tool_name.clone(),
+            message_id: prompt_message_id,
+            deadline,
             decision: None,
         };
-        let deadline = started.saturating_add(timeout_ms);
         self.poller.prompt_posted(api.now_ms());
         loop {
             let remaining = deadline.saturating_sub(api.now_ms());
             if remaining == 0 {
+                break;
+            }
+            if self.poller.page_full() {
+                // The button can be beyond a page we cannot safely confirm.
+                api.sleep_ms(remaining);
                 break;
             }
             self.pump(api, cfg, Some(&mut waiting), Some(remaining));
@@ -518,18 +586,16 @@ impl Session {
             };
             api.sleep_ms(pause.min(deadline.saturating_sub(now)));
         }
-        if let Some(message_id) = prompt_message_id {
-            let _ = call_retrying(
-                api,
-                "editMessageText",
-                &json!({
-                    "chat_id": chat_id,
-                    "message_id": message_id,
-                    "text": timed_out_text(&request.tool_name),
-                    "reply_markup": { "inline_keyboard": [] },
-                }),
-            );
-        }
+        let _ = call_retrying(
+            api,
+            "editMessageText",
+            &json!({
+                "chat_id": chat_id,
+                "message_id": prompt_message_id,
+                "text": timed_out_text(&request.tool_name),
+                "reply_markup": { "inline_keyboard": [] },
+            }),
+        );
         Err(format!(
             "telegram: no approval answer within {} s",
             cfg.approval_timeout_secs
