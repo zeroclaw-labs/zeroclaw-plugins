@@ -219,7 +219,7 @@ mod component {
                     LogLevel::Warn,
                     PluginAction::Reject,
                     None,
-                    "telegram: a sender who is not allowed wrote and was told so",
+                    "telegram: a sender who is not allowed wrote; a notice to them is queued",
                     json!({
                         "sender": identity,
                         "hint": "add the username or id to allowed_users and to the agent's peer group",
@@ -420,7 +420,13 @@ mod component {
             alarm: Option<Pollable>,
             /// Something already received is waiting for this answer.
             wanted: bool,
+            /// Waits in a row that ended at once.
+            quick: Cell<u32>,
         }
+
+        /// Waits in a row that may end at once before the call gives up
+        /// waiting on a request.
+        const MAX_QUICK_LOOKS: u32 = 16;
 
         impl Wait {
             /// What to do when `io` is not ready: `None` to look at it again
@@ -434,15 +440,26 @@ mod component {
                 let now = Instant::now();
                 if let Some(alarm) = &self.alarm {
                     let _ = poll(&[&io(), alarm]);
-                } else if (self.wanted || arriving) && now < self.deadline {
+                } else if (self.wanted || arriving) && self.quick.get() < MAX_QUICK_LOOKS {
+                    // Never past the request's own deadline, whatever the
+                    // call has left.
                     let left = PATIENCE
                         .get()
-                        .and_then(|until| until.checked_duration_since(now))
+                        .and_then(|until| until.min(self.deadline).checked_duration_since(now))
                         .filter(|left| !left.is_zero());
                     if let Some(left) = left {
                         let timer = subscribe_duration(nanos(left));
                         let _ = poll(&[&io(), &timer]);
-                        return None;
+                        // I/O that says it is ready and then has nothing is
+                        // looked at a few times, not for the whole wait.
+                        if now.elapsed() < Duration::from_millis(1) {
+                            self.quick.set(self.quick.get() + 1);
+                        } else {
+                            self.quick.set(0);
+                        }
+                        if Instant::now() < self.deadline {
+                            return None;
+                        }
                     }
                 }
                 Some(if Instant::now() >= self.deadline {
@@ -468,6 +485,7 @@ mod component {
                 deadline: Instant::now() + limits.total,
                 alarm: foreground.then(|| subscribe_duration(nanos(limits.total))),
                 wanted,
+                quick: Cell::new(0),
             };
             let (request, options) = prepare(verb, url, headers, &limits)?;
             let outgoing = request.body().map_err(|()| "request body unavailable")?;
@@ -730,12 +748,9 @@ mod component {
                 ],
                 Some(body.to_string().into_bytes()),
                 limits,
-                // Nobody waits on the answer to these three. Anything else
-                // started here is a lookup a received message is held for.
-                !matches!(
-                    method,
-                    "getUpdates" | "setMyCommands" | "answerCallbackQuery"
-                ),
+                // The two lookups a received message is held for. Nothing
+                // else started here is worth holding the call for.
+                matches!(method, "getFile" | "getMe"),
             );
             let answer = match request {
                 Ok(request) => self.receive.track(request),
@@ -791,6 +806,9 @@ mod component {
             })
         }
     }
+
+    /// The reaction the host sets on a message it has accepted.
+    const ACCEPTED_MARK: &str = "👀";
 
     /// Steps one `poll-message` takes on a message that is waiting for its
     /// files, within the brief wait the call is allowed.
@@ -989,10 +1007,14 @@ mod component {
                     // A message that is waiting for its files is worked on
                     // for as long as this call may wait, one step at a time:
                     // the listener's next call can be half a second away.
+                    // A failed attempt ends it: the next one is for a later
+                    // call, not for the same instant.
+                    let failures = instance.session.fetch_failures();
                     let mut steps = 0;
                     while message.is_none()
                         && steps < MAX_STEPS_PER_CALL
                         && instance.session.holds_a_message()
+                        && instance.session.fetch_failures() == failures
                         && http::patience_left()
                     {
                         message = instance.session.next_message(api, cfg);
@@ -1160,7 +1182,15 @@ mod component {
             message_id: String,
             emoji: String,
         ) -> Result<(), String> {
-            outbound(|_, _, api| outbound::add_reaction(api, &channel_id, &message_id, &emoji))?
+            outbound(|instance, _, api| {
+                let reacted = outbound::add_reaction(api, &channel_id, &message_id, &emoji);
+                // The host's mark on a message it has accepted. While it
+                // streams the reply into a draft it shows no typing itself.
+                if emoji == ACCEPTED_MARK && instance.boot.drafts {
+                    instance.session.show_typing(&channel_id);
+                }
+                reacted
+            })?
         }
 
         fn remove_reaction(

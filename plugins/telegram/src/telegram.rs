@@ -713,20 +713,30 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
     if text.is_none() && media.is_none() && !caption_only {
         return Parsed::Skip;
     }
-    // After the check above, so only a message this plugin would have
-    // delivered earns its sender a notice.
-    if !cfg.allowed_users.is_empty() && !is_user_allowed(&ids, &cfg.allowed_users) {
-        return Parsed::NotAllowed(Stranger {
-            chat_id,
-            identity: ids.last().unwrap_or(sender).clone(),
-            private: chat_id > 0,
-        });
-    }
     if let Some((media, _)) = &media {
         let audio = matches!(media.kind, MediaKind::Voice | MediaKind::Audio);
         if audio && !cfg.download_media {
             return Parsed::Skip;
         }
+    }
+    // After the checks above, so only a message this plugin would have
+    // delivered earns its sender a notice.
+    if !cfg.allowed_users.is_empty() && !is_user_allowed(&ids, &cfg.allowed_users) {
+        let chat = message.get("chat");
+        let from_id = message
+            .get("from")
+            .and_then(|from| from.get("id"))
+            .and_then(Value::as_i64);
+        return Parsed::NotAllowed(Stranger {
+            chat_id,
+            identity: ids.last().unwrap_or(sender).clone(),
+            // Telegram's own word for it, and the chat is the sender's.
+            private: chat
+                .and_then(|chat| chat.get("type"))
+                .and_then(Value::as_str)
+                == Some("private")
+                && from_id == Some(chat_id),
+        });
     }
 
     let reply_to_bot = is_reply_to_bot(message, bot.id);

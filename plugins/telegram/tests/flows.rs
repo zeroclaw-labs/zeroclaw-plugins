@@ -11,8 +11,8 @@ use std::task::Poll;
 use serde_json::{json, Value};
 use telegram::api::{
     encode_file_path, inspect, multipart_body, multipart_content_type, not_sent, pick_boundary,
-    split_http_url, ApiReply, BotApi, FilePart, Pending, ReceiveConnections, PREEMPTED,
-    RETRY_PAUSE_MS,
+    split_http_url, ApiReply, BotApi, FilePart, Pending, ReceiveCall, ReceiveConnections,
+    PREEMPTED, RETRY_PAUSE_MS,
 };
 use telegram::approval::{Decision, Request};
 use telegram::outbound::{
@@ -2380,7 +2380,10 @@ fn a_sender_who_is_not_allowed_is_told_once_in_a_private_chat() {
         text_update(1, 2002, 1, "let me in"),
         text_update(2, 2002, 2, "hello?"),
         {"update_id": 3, "message": {"message_id": 3, "date": 0, "text": "anyone",
-            "from": {"id": 2002}, "chat": {"id": -100500, "type": "supergroup"}}},
+            "from": {"id": 2003}, "chat": {"id": -100500, "type": "supergroup"}}},
+        // "Private" is Telegram's word for the chat, not a guess from its id.
+        {"update_id": 5, "message": {"message_id": 5, "date": 0, "text": "odd",
+            "from": {"id": 2004}, "chat": {"id": 2004, "type": "group"}}},
         {"update_id": 4, "message": {"message_id": 4, "date": 0, "text": "hi",
             "from": {"id": 7, "username": "alice"}, "chat": {"id": 7, "type": "private"}}},
     ]));
@@ -2416,7 +2419,7 @@ fn a_sender_who_is_not_allowed_is_told_once_in_a_private_chat() {
         ..cfg
     };
     api.now = STRANGER_NOTICE_GAP_MS + 1_000;
-    api.updates(json!([text_update(5, 2002, 5, "still here")]));
+    api.updates(json!([text_update(6, 2002, 6, "still here")]));
     for step in 0..6 {
         api.now += step * 100;
         assert!(session.next_message(&mut api, &cfg).is_none());
@@ -2442,7 +2445,7 @@ fn without_allowed_users_nobody_is_turned_away_here() {
 }
 
 #[test]
-fn a_streaming_channel_shows_typing_as_soon_as_a_message_is_handed_over() {
+fn typing_for_a_streamed_reply_waits_for_the_host_to_accept_the_message() {
     let streaming = TelegramConfig {
         stream_mode: StreamMode::Partial,
         register_commands: false,
@@ -2455,12 +2458,21 @@ fn a_streaming_channel_shows_typing_as_soon_as_a_message_is_handed_over() {
             "is_topic_message": true, "message_thread_id": 77,
             "from": {"id": 5}, "chat": {"id": -100700, "type": "supergroup"}}},
     ]));
-    // The message is handed over first; typing goes out on the calls after.
     assert_eq!(
         session.next_message(&mut api, &streaming).unwrap().content,
         "in a topic"
     );
+    // Handing a message over shows nothing: the host may still turn its
+    // sender away, and a stranger must not be shown that the bot is typing.
+    for _ in 0..3 {
+        api.now += 50;
+        session.next_message(&mut api, &streaming);
+    }
     assert_eq!(api.count("sendChatAction"), 0);
+
+    // The host accepted it (the shim calls this when it sets its mark).
+    session.show_typing("-100700:77");
+    assert_eq!(api.count("sendChatAction"), 0, "sent between calls");
     for _ in 0..3 {
         api.now += 50;
         session.next_message(&mut api, &streaming);
@@ -2473,21 +2485,49 @@ fn a_streaming_channel_shows_typing_as_soon_as_a_message_is_handed_over() {
         "77"
     );
     assert_eq!(typing[0]["action"], "typing");
+}
 
-    // With streaming off the host's own typing loop covers it.
-    let plain = TelegramConfig {
+#[test]
+fn what_a_person_is_shown_is_not_sent_again_after_an_interruption() {
+    // A notice or a typing indicator that was cut off may have arrived.
+    let mut api = Script::default();
+    api.answer("sendMessage", Err(PREEMPTED.into()));
+    let mut notice = ReceiveCall::once("sendMessage", json!({ "chat_id": "1", "text": "x" }));
+    assert_eq!(notice.step(&mut api), Poll::Ready(Err(PREEMPTED.into())));
+    assert_eq!(api.count("sendMessage"), 1);
+
+    // A lookup changes nothing at Telegram, so it is simply asked again.
+    api.answer("getMe", Err(PREEMPTED.into()));
+    let mut lookup = ReceiveCall::new("getMe", json!({}));
+    assert!(lookup.step(&mut api).is_pending());
+    assert!(lookup.step(&mut api).is_ready());
+    assert_eq!(api.count("getMe"), 2);
+}
+
+#[test]
+fn a_notice_still_going_out_does_not_hold_up_messages_coming_in() {
+    let cfg = TelegramConfig {
+        allowed_users: vec!["alice".to_string()],
         register_commands: false,
         ..TelegramConfig::default()
     };
     let mut api = Script::default();
-    let mut session = self::session();
-    api.updates(json!([text_update(1, 5, 1, "hello")]));
-    assert!(session.next_message(&mut api, &plain).is_some());
-    for _ in 0..3 {
-        api.now += 50;
-        session.next_message(&mut api, &plain);
+    let mut session = session();
+    api.delay("sendMessage", 60_000); // the notice crawls
+    api.updates(json!([text_update(1, 2002, 1, "let me in")]));
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    api.now += 1_100;
+    api.updates(json!([
+        {"update_id": 2, "message": {"message_id": 2, "date": 0, "text": "hi",
+            "from": {"id": 7, "username": "alice"}, "chat": {"id": 7, "type": "private"}}},
+    ]));
+    let mut handed = Vec::new();
+    for _ in 0..4 {
+        api.now += 100;
+        handed.extend(session.next_message(&mut api, &cfg).map(|m| m.content));
     }
-    assert_eq!(api.count("sendChatAction"), 0);
+    assert_eq!(handed, vec!["hi"]);
+    assert_eq!(api.count("sendMessage"), 1);
 }
 
 #[test]

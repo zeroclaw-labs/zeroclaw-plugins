@@ -307,6 +307,9 @@ pub struct ReceiveCall {
     body: Value,
     answer: Option<Pending<ApiReply>>,
     retry_at: Option<u64>,
+    /// Telegram may already have acted on a request that was interrupted,
+    /// so it is given up instead of being sent again.
+    once: bool,
 }
 
 impl ReceiveCall {
@@ -316,6 +319,16 @@ impl ReceiveCall {
             body,
             answer: None,
             retry_at: None,
+            once: false,
+        }
+    }
+
+    /// A call that shows something to a person, such as a message or a
+    /// typing indicator. Sent again only when it certainly never left.
+    pub fn once(method: &'static str, body: Value) -> Self {
+        Self {
+            once: true,
+            ..Self::new(method, body)
         }
     }
 
@@ -327,7 +340,7 @@ impl ReceiveCall {
             .answer
             .get_or_insert_with(|| api.begin(self.method, &self.body));
         match inspect(request) {
-            Poll::Ready(Err(error)) if error == PREEMPTED => {
+            Poll::Ready(Err(error)) if error == PREEMPTED && !self.once => {
                 self.answer = None;
                 Poll::Pending
             }

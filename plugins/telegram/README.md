@@ -134,7 +134,8 @@ in the warm instance and returns from `poll-message` whenever the network
 would block. Later calls collect the headers and body. A call waits up to
 0.3 s for an answer that has started to arrive, or for a file or lookup that
 a received message is held for, so those do not wait for the listener's next
-call. Sending a reply,
+call. Nothing else holds a call, and the wait never outlasts the request's
+own deadline. Sending a reply,
 typing, reacting or finishing a draft can proceed during that wait, including
 when the host sends a message without a preceding inbound turn.
 
@@ -250,9 +251,10 @@ not Telegram reactions and are skipped, so a handled message ends with no
 reaction, as with the built-in channel.
 
 With `stream_mode = "partial"` the host shows no typing while it writes into
-the draft, so the plugin sends one typing indicator when it hands a message
-over, as the built-in channel does. It goes to the forum topic the message
-came from; the built-in channel's does not arrive there.
+the draft, so the plugin sends one typing indicator when the host marks a
+message as accepted (its 👀). It goes to the forum topic the message came
+from; the built-in channel's does not arrive there. With
+`[channels].ack_reactions` off there is no mark and no indicator.
 
 ### Streaming
 

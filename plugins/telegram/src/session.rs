@@ -22,7 +22,7 @@ use crate::outbound::{
 use crate::poll::{Health, Notice, Poller};
 use crate::telegram::{
     parse_update, stranger_notice, BotIdentity, Callback, Inbound, Inbox, MediaKind, Parsed,
-    Stranger, StreamMode, TelegramConfig, ALBUM_SETTLE_MS,
+    Stranger, TelegramConfig, ALBUM_SETTLE_MS,
 };
 
 /// How often the approval export checks its outstanding HTTP operation.
@@ -33,7 +33,10 @@ pub const MAX_FETCH_ATTEMPTS: u32 = 3;
 pub const STRANGER_NOTICE_GAP_MS: u64 = 60_000;
 /// Chats remembered for that gap. Past this many in a minute, the rest get
 /// no notice: a flood of strangers must not become a flood of sends.
-pub const MAX_STRANGERS: usize = 32;
+pub const MAX_STRANGERS: usize = 8;
+/// Typing indicators and notices waiting to go out. More than this are
+/// dropped: none of them is worth holding anything else up for.
+pub const MAX_EFFECTS: usize = 16;
 /// How long to wait before asking Telegram for the bot's username again.
 const USERNAME_RETRY_MS: u64 = 60_000;
 const COMMAND_RETRY_MS: u64 = 5_000;
@@ -54,8 +57,8 @@ pub enum Event {
     },
     /// Someone who may not decide pressed an approval button.
     ApprovalNotAccepted,
-    /// A sender `allowed_users` does not admit wrote in a private chat and
-    /// was told so.
+    /// A sender `allowed_users` does not admit wrote in a private chat, and
+    /// a notice to them was queued.
     SenderNotAllowed {
         identity: String,
     },
@@ -163,6 +166,11 @@ impl Session {
         !self.inbox.is_empty()
     }
 
+    /// Failed attempts at the file being fetched now.
+    pub fn fetch_failures(&self) -> u32 {
+        self.fetch_attempts
+    }
+
     /// Hand over one message, or advance the I/O needed to make one ready.
     pub fn next_message<A: BotApi>(
         &mut self,
@@ -175,16 +183,16 @@ impl Session {
             }
         }
         if self.inbox.is_empty() {
-            if self.effects.is_empty() {
-                self.pump(api, cfg, None, None);
-            }
+            // Not held up by what is still going out: a notice or a typing
+            // indicator on a slow connection must not stop messages coming in.
+            self.pump(api, cfg, None, None);
             if self.front_is(|front| !cfg.download_media || front.media.is_empty()) {
-                return self.hand_over(cfg);
+                return self.take();
             }
         } else {
             self.fetch_one(api, cfg);
             if self.front_is(|front| front.media.is_empty()) {
-                return self.hand_over(cfg);
+                return self.take();
             }
         }
         // A pending or failed registration must never gate the receive pump.
@@ -198,19 +206,18 @@ impl Session {
         self.inbox.front_mut().is_some_and(|front| test(front))
     }
 
-    /// Give the front message to the host.
-    fn hand_over(&mut self, cfg: &TelegramConfig) -> Option<Inbound> {
-        let inbound = self.take()?;
-        if cfg.stream_mode == StreamMode::Partial {
-            // While it streams into a draft the host shows no typing, and the
-            // built-in channel shows it from the moment a message arrives.
-            // Sent between calls, so the message itself does not wait for it.
-            if let Some(body) = typing_body(&inbound.reply_target) {
+    /// Show "typing" where a message the host has accepted came from. The
+    /// host shows none while it streams a reply into a draft, and the
+    /// built-in channel shows it from the moment a message arrives. Sent
+    /// between calls, and only for a message the host took: a sender the
+    /// host turns away is shown nothing.
+    pub fn show_typing(&mut self, recipient: &str) {
+        if let Some(body) = typing_body(recipient) {
+            if self.effects.len() < MAX_EFFECTS {
                 self.effects
-                    .push_back(ReceiveCall::new("sendChatAction", body));
+                    .push_back(ReceiveCall::once("sendChatAction", body));
             }
         }
-        Some(inbound)
     }
 
     /// Tell a sender who is not allowed how to be let in: in a private chat
@@ -231,7 +238,7 @@ impl Session {
         }
         self.strangers.push_back((stranger.chat_id, now));
         let notice = stranger_notice(cfg, &stranger.identity);
-        self.effects.push_back(ReceiveCall::new(
+        self.effects.push_back(ReceiveCall::once(
             "sendMessage",
             notice_body(stranger.chat_id, &notice),
         ));
