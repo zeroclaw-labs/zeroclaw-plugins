@@ -88,14 +88,6 @@ pub fn notice_body(chat_id: i64, notice: &str) -> Value {
     })
 }
 
-/// "Typing" in the chat or topic a message came from.
-pub fn typing_body(recipient: &str) -> Option<Value> {
-    let target = Target::parse(recipient).ok()?;
-    let mut body = target.body();
-    body["action"] = json!("typing");
-    Some(body)
-}
-
 enum Posted {
     Sent,
     /// Telegram's flood limit, after the retries that fit in the call.
@@ -667,7 +659,16 @@ pub enum FetchError {
     /// Trying again cannot help: too large, or Telegram no longer has it.
     Permanent(String),
     /// Worth another attempt on a later poll.
-    Transient(String),
+    Transient { reason: String, retry_in_ms: u64 },
+}
+
+impl FetchError {
+    fn transient(reason: String) -> Self {
+        Self::Transient {
+            reason,
+            retry_in_ms: crate::api::RETRY_PAUSE_MS,
+        }
+    }
 }
 
 /// The two requests for one inbound file. Neither holds an export while
@@ -698,7 +699,7 @@ impl Fetch {
             ))));
         }
         if let Self::Locate(call) = self {
-            let reply = std::task::ready!(call.step(api)).map_err(FetchError::Transient)?;
+            let reply = std::task::ready!(call.step(api)).map_err(FetchError::transient)?;
             let Some(path) = reply
                 .result()
                 .filter(|_| reply.ok())
@@ -708,7 +709,12 @@ impl Fetch {
             else {
                 return Poll::Ready(Err(match reply.refusal_code() {
                     Some(400 | 403) => FetchError::Permanent(reply.send_failure()),
-                    _ => FetchError::Transient(reply.send_failure()),
+                    _ => FetchError::Transient {
+                        reason: reply.send_failure(),
+                        retry_in_ms: reply
+                            .retry_after_secs()
+                            .map_or(crate::api::RETRY_PAUSE_MS, |s| s.saturating_mul(1000)),
+                    },
                 }));
             };
             *self = Self::Download(api.download(path, max_bytes));
@@ -720,7 +726,7 @@ impl Fetch {
             if error == TOO_LARGE {
                 FetchError::Permanent(error)
             } else {
-                FetchError::Transient(error)
+                FetchError::transient(error)
             }
         })?;
         if data.len() as u64 > max_bytes {

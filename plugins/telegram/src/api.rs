@@ -226,6 +226,10 @@ impl<T: 'static> ReceiveConnections<T> {
 pub trait BotApi {
     /// Milliseconds on a monotonic clock.
     fn now_ms(&self) -> u64;
+    /// Whether this listener call has time to advance more receive work.
+    fn receive_time_left(&self) -> bool {
+        true
+    }
     fn sleep_ms(&mut self, ms: u64);
     /// Call a Bot API method with a JSON body. `Err` is why no answer came,
     /// as a short name with no URL in it.
@@ -323,8 +327,7 @@ impl ReceiveCall {
         }
     }
 
-    /// A call that shows something to a person, such as a message or a
-    /// typing indicator. Sent again only when it certainly never left.
+    /// A notice is sent again only when it certainly never left.
     pub fn once(method: &'static str, body: Value) -> Self {
         Self {
             once: true,

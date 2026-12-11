@@ -64,7 +64,11 @@ struct Script {
     call_ms: u64,
     answers: HashMap<String, VecDeque<Answer>>,
     clock: Rc<Cell<u64>>,
+    clock_reads: Cell<usize>,
     delays: HashMap<String, VecDeque<u64>>,
+    /// A request holds a clone until completion or cancellation.
+    single_slot: Option<Rc<()>>,
+    slot_refusals: Vec<String>,
     /// `(time, method, body)` for every call.
     calls: Vec<(u64, String, Value)>,
     uploads: Vec<Upload>,
@@ -138,6 +142,7 @@ impl Script {
 
 impl BotApi for Script {
     fn now_ms(&self) -> u64 {
+        self.clock_reads.set(self.clock_reads.get() + 1);
         self.clock.set(self.now);
         self.now
     }
@@ -172,8 +177,22 @@ impl BotApi for Script {
     }
 
     fn begin(&mut self, method: &str, body: &Value) -> Pending<ApiReply> {
+        if self
+            .single_slot
+            .as_ref()
+            .is_some_and(|slot| Rc::strong_count(slot) > 1)
+        {
+            self.slot_refusals.push(method.to_owned());
+            return Box::pin(ready(Err("ConnectionLimitReached".into())));
+        }
+        let lease = self.single_slot.clone();
         let answer = self.call(method, body);
-        self.pending(method, answer)
+        let pending = self.pending(method, answer);
+        Box::pin(async move {
+            let result = pending.await;
+            drop(lease);
+            result
+        })
     }
 
     fn upload(&mut self, method: &str, fields: &[(&str, String)], file: &FilePart<'_>) -> Answer {
@@ -243,7 +262,7 @@ fn immediate_empty_answers_are_spaced_by_the_interval() {
         assert!(session.next_message(&mut api, &cfg).is_none());
     }
     // 4 s of asking. The probe at 0 is followed at once by the first request
-    // that waits; after that the default 1 s interval: 100, 1100, 2100, 3100.
+    // that waits. Further empty answers are spaced by the configured second.
     assert_eq!(api.count("getUpdates"), 5);
     assert_eq!(
         api.bodies("getUpdates")[0],
@@ -543,7 +562,7 @@ fn without_download_media_a_photo_is_delivered_as_its_placeholder() {
 }
 
 #[test]
-fn with_download_media_the_file_is_fetched_on_the_next_call() {
+fn a_ready_file_is_delivered_in_the_same_call() {
     let cfg = TelegramConfig {
         download_media: true,
         ..TelegramConfig::default()
@@ -552,9 +571,6 @@ fn with_download_media_the_file_is_fetched_on_the_next_call() {
     api.updates(json!([photo_update(1, 100)]));
     api.downloads.push_back(Ok(vec![1, 2, 3]));
     let mut session = session();
-    // One piece of network work per call: the poll, then the file.
-    assert!(session.next_message(&mut api, &cfg).is_none());
-    assert_eq!(api.methods(), vec!["getUpdates"]);
     let delivered = session
         .next_message(&mut api, &cfg)
         .expect("delivered with its file");
@@ -581,7 +597,6 @@ fn a_file_that_cannot_be_fetched_does_not_hold_up_the_message() {
     let mut api = Script::default();
     api.updates(json!([photo_update(1, 5 * 1024 * 1024)]));
     let mut session = session();
-    session.next_message(&mut api, &cfg);
     let delivered = session.next_message(&mut api, &cfg).expect("delivered");
     assert_eq!(api.count("getFile"), 0);
     assert_eq!(
@@ -601,9 +616,10 @@ fn a_file_that_cannot_be_fetched_does_not_hold_up_the_message() {
             .push_back(Err("ConnectionReadTimeout".to_string()));
     }
     let mut session = Session::default();
-    session.next_message(&mut api, &cfg);
-    for _ in 1..MAX_FETCH_ATTEMPTS {
+    for attempt in 1..MAX_FETCH_ATTEMPTS {
         assert!(session.next_message(&mut api, &cfg).is_none());
+        assert_eq!(api.count("getFile"), attempt as usize);
+        api.now += RETRY_PAUSE_MS;
     }
     let delivered = session
         .next_message(&mut api, &cfg)
@@ -621,7 +637,6 @@ fn a_file_that_cannot_be_fetched_does_not_hold_up_the_message() {
     api.answer("getFile", ok(json!({ "file_path": "a.jpg" })));
     api.answer("getFile", refused(400, "Bad Request: file is too big"));
     let mut session = Session::default();
-    session.next_message(&mut api, &cfg);
     assert!(session.next_message(&mut api, &cfg).is_some());
     let refused_file = session.next_message(&mut api, &cfg).expect("delivered");
     assert!(refused_file
@@ -1489,10 +1504,10 @@ fn slow_requests_do_not_run_back_to_back() {
         register_commands: false,
         ..TelegramConfig::default()
     };
-    let mut api = Script {
-        call_ms: 800,
-        ..Script::default()
-    };
+    let mut api = Script::default();
+    for _ in 0..10 {
+        api.delay("getUpdates", 800);
+    }
     let mut session = session();
     for step in 0..100 {
         api.now = step * 100;
@@ -1579,13 +1594,15 @@ fn a_prompt_adopts_the_outstanding_poll_and_keeps_the_next_chats_message() {
     let cfg = TelegramConfig::default();
     let mut api = Script::default();
     let mut session = session();
-    session.next_message(&mut api, &cfg);
-    api.now = 1000;
-    api.delay("getUpdates", 350);
+    api.updates(json!([]));
+    api.delay("getUpdates", 0);
+    api.delay("getUpdates", 1350);
     api.updates(json!([
         text_update(1, 7, 12, "meanwhile"),
         press(2, "approval:id:approve", 5, 5)
     ]));
+    session.next_message(&mut api, &cfg);
+    api.now = 1000;
     session.next_message(&mut api, &cfg);
     assert_eq!(
         session.request_approval(&mut api, &cfg, "5", &shell_request(), "id"),
@@ -1607,10 +1624,12 @@ fn a_pending_poll_can_outlive_a_prompt_and_a_backoff_cannot_be_bypassed() {
     };
     let mut api = Script::default();
     let mut session = session();
+    api.updates(json!([]));
+    api.delay("getUpdates", 0);
+    api.delay("getUpdates", 11_000);
+    api.answer("getUpdates", flood(17));
     session.next_message(&mut api, &cfg);
     api.now = 1000;
-    api.delay("getUpdates", 10_000);
-    api.answer("getUpdates", flood(17));
     session.next_message(&mut api, &cfg);
     assert!(session
         .request_approval(&mut api, &cfg, "5", &shell_request(), "id")
@@ -1857,7 +1876,6 @@ fn rebuild_replays_an_album_while_its_file_and_an_approval_are_pending() {
         "other chat"
     );
     api.now = 700;
-    assert!(first.next_message(&mut api, &cfg).is_none());
     api.delay("download", 2000);
     assert!(first.next_message(&mut api, &cfg).is_none());
     assert_eq!(api.count("getFile"), 1);
@@ -1882,7 +1900,6 @@ fn rebuild_replays_an_album_while_its_file_and_an_approval_are_pending() {
         "other chat"
     );
     api.now += 700;
-    assert!(rebuilt.next_message(&mut api, &cfg).is_none());
     let photo = rebuilt
         .next_message(&mut api, &cfg)
         .expect("file handed over after rebuild");
@@ -2279,8 +2296,9 @@ fn an_unstructured_get_file_refusal_retries_and_keeps_the_file() {
             }),
         );
         let mut session = session();
-        for _ in 0..3 {
+        for _ in 0..2 {
             assert!(session.next_message(&mut api, &cfg).is_none());
+            api.now += RETRY_PAUSE_MS;
         }
         assert_eq!(
             session.next_message(&mut api, &cfg).unwrap().attachments[0]
@@ -2445,7 +2463,7 @@ fn without_allowed_users_nobody_is_turned_away_here() {
 }
 
 #[test]
-fn typing_for_a_streamed_reply_waits_for_the_host_to_accept_the_message() {
+fn receiving_and_reacting_in_partial_mode_do_not_send_typing() {
     let streaming = TelegramConfig {
         stream_mode: StreamMode::Partial,
         register_commands: false,
@@ -2470,26 +2488,20 @@ fn typing_for_a_streamed_reply_waits_for_the_host_to_accept_the_message() {
     }
     assert_eq!(api.count("sendChatAction"), 0);
 
-    // The host accepted it (the shim calls this when it sets its mark).
-    session.show_typing("-100700:77");
-    assert_eq!(api.count("sendChatAction"), 0, "sent between calls");
-    for _ in 0..3 {
-        api.now += 50;
+    for message in ["telegram_-100700_1", "telegram_-100700_1", "invalid"] {
+        assert_eq!(
+            add_reaction(&mut api, "-100700:77", message, "👀").is_ok(),
+            message != "invalid"
+        );
         session.next_message(&mut api, &streaming);
     }
-    let typing = api.bodies("sendChatAction");
-    assert_eq!(typing.len(), 1);
-    assert_eq!(typing[0]["chat_id"], "-100700");
-    assert_eq!(
-        typing[0]["message_thread_id"].to_string().trim_matches('"'),
-        "77"
-    );
-    assert_eq!(typing[0]["action"], "typing");
+    assert_eq!(api.count("setMessageReaction"), 2);
+    assert_eq!(api.count("sendChatAction"), 0);
 }
 
 #[test]
 fn what_a_person_is_shown_is_not_sent_again_after_an_interruption() {
-    // A notice or a typing indicator that was cut off may have arrived.
+    // A notice that was cut off may have arrived.
     let mut api = Script::default();
     api.answer("sendMessage", Err(PREEMPTED.into()));
     let mut notice = ReceiveCall::once("sendMessage", json!({ "chat_id": "1", "text": "x" }));
@@ -2570,10 +2582,8 @@ fn the_first_long_poll_follows_the_probe_at_once() {
     };
     let mut api = Script::default();
     let mut session = session();
-    // The probe is answered empty. Nothing has waited on Telegram yet, so the
-    // request that does wait starts on the very next call, not a second later.
-    assert!(session.next_message(&mut api, &cfg).is_none());
-    api.now += 10;
+    api.delay("getUpdates", 0);
+    api.delay("getUpdates", 30_000);
     api.delay("getUpdates", 30_000);
     assert!(session.next_message(&mut api, &cfg).is_none());
     let polls = api.bodies("getUpdates");
@@ -2582,4 +2592,294 @@ fn the_first_long_poll_follows_the_probe_at_once() {
         (polls[0]["timeout"].as_u64(), polls[1]["timeout"].as_u64()),
         (Some(0), Some(30))
     );
+    api.now = 30_000;
+    assert!(session.needs_service(api.now_ms()));
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    let starts: Vec<_> = api.calls.iter().map(|(at, _, _)| *at).collect();
+    assert_eq!(starts, [0, 0, 30_000]);
+}
+
+#[test]
+fn notices_and_stale_buttons_leave_room_for_approval_feedback() {
+    let cfg = TelegramConfig {
+        allowed_users: vec!["5".into()],
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut api = Script::default();
+    let mut session = session();
+    let mut batch: Vec<_> = (1..=6)
+        .map(|id| text_update(id, id + 20, id, "hi"))
+        .collect();
+    batch.extend((7..=30).map(|id| press(id, "approval:old:deny", 5, 5)));
+    // These notices arrive after stale presses filled the ordinary queue.
+    batch.extend((31..=32).map(|id| text_update(id, id + 20, id, "hi")));
+    api.updates(json!(batch))
+        .updates(json!([press(33, "approval:active:approve", 5, 5)]));
+    session.next_message(&mut api, &cfg);
+    assert_eq!(
+        session
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::SenderNotAllowed { .. }))
+            .count(),
+        6
+    );
+    assert_eq!(
+        session.request_approval(&mut api, &cfg, "5", &shell_request(), "active"),
+        Ok(Decision::Approve)
+    );
+    let before = api.calls.len();
+    for _ in 0..40 {
+        session.next_message(&mut api, &cfg);
+    }
+    let effects: Vec<_> = api.calls[before..]
+        .iter()
+        .filter(|(_, method, _)| method != "getUpdates")
+        .collect();
+    assert_eq!(effects[0].2["callback_query_id"], "cb33");
+    assert_eq!(effects[1].1, "editMessageText");
+    assert_eq!(api.count("sendMessage"), 7); // Six notices and the prompt.
+    assert_eq!(api.count("answerCallbackQuery"), 7); // Six stale presses and the decision.
+}
+
+#[test]
+fn file_retry_waits_for_telegram_then_finishes_the_remaining_album() {
+    let cfg = TelegramConfig {
+        download_media: true,
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut files: Vec<_> = (1..=2).map(|id| photo_update(id, 10)).collect();
+    for update in &mut files {
+        update["message"]["media_group_id"] = json!("album");
+    }
+    let mut session = session();
+    let mut api = Script::default();
+    api.updates(json!(files));
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    api.now = 700;
+    api.answer("getFile", refused(502, "Bad Gateway"));
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert_eq!(api.count("getFile"), 1);
+    api.now += RETRY_PAUSE_MS;
+    api.answer("getFile", flood(7));
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert_eq!(api.count("getFile"), 2);
+    api.now += 6999;
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert_eq!(api.count("getFile"), 2);
+    api.now += 1;
+    let album = session.next_message(&mut api, &cfg).unwrap();
+    assert_eq!(api.count("getFile"), 4);
+    assert_eq!(album.attachments.len(), 2);
+}
+
+#[test]
+fn a_pending_file_connect_retry_is_inspected_once_per_call() {
+    let cfg = TelegramConfig {
+        download_media: true,
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut session = session();
+    let mut api = Script::default();
+    api.updates(json!([photo_update(1, 10)]));
+    api.answer("getFile", Err("ConnectionRefused".into()));
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    api.clock_reads.set(0);
+    api.now = RETRY_PAUSE_MS - 1;
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    // One clock check at the file and one at its pending connect retry.
+    assert_eq!(api.clock_reads.get(), 2);
+    assert_eq!(api.count("getFile"), 1);
+    api.now += 1;
+    assert_eq!(
+        session
+            .next_message(&mut api, &cfg)
+            .unwrap()
+            .attachments
+            .len(),
+        1
+    );
+    assert_eq!(api.count("getFile"), 2);
+}
+
+#[test]
+fn one_file_with_pending_headers_takes_two_more_listener_calls() {
+    let cfg = TelegramConfig {
+        download_media: true,
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut api = Script::default();
+    let mut session = session();
+    api.updates(json!([photo_update(1, 10)]));
+    api.delay("getFile", 1);
+    api.delay("download", 1);
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    api.now = 500;
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    api.now = 1000;
+    assert_eq!(
+        session
+            .next_message(&mut api, &cfg)
+            .unwrap()
+            .attachments
+            .len(),
+        1
+    );
+    assert_eq!(api.count("getFile"), 1);
+    assert_eq!(api.slept_ms, 0);
+}
+
+#[test]
+fn a_private_notice_requires_a_positive_sender_chat_and_a_deliverable_album_member() {
+    let cfg = TelegramConfig {
+        allowed_users: vec!["operator".into()],
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut api = Script::default();
+    let mut session = session();
+    let video = |id, chat| {
+        json!({"update_id":id,"message":{
+            "message_id":id,"from":{"id":chat},"chat":{"type":"private","id":chat},
+            "media_group_id":"g","video":{"file_id":"v"},"caption":"caption"
+        }})
+    };
+    let mut photo = photo_update(5, 10);
+    photo["message"]["media_group_id"] = json!("g");
+    api.updates(json!([
+        text_update(1, 0, 1, "zero"),
+        text_update(2, -7, 2, "negative"),
+        video(3, 16),
+        video(4, 5),
+        photo
+    ]));
+    for _ in 0..4 {
+        assert!(session.next_message(&mut api, &cfg).is_none());
+    }
+    let notices = api.bodies("sendMessage");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["chat_id"], "5");
+    assert_eq!(session.poller.offset(), 6);
+}
+
+#[test]
+fn a_due_poll_gets_the_only_connection_before_a_queued_notice() {
+    let cfg = TelegramConfig {
+        allowed_users: vec!["5".into()],
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut api = Script {
+        single_slot: Some(Rc::new(())),
+        ..Script::default()
+    };
+    let mut session = session();
+    api.updates(json!([text_update(1, 7, 1, "stranger")]));
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    api.delay("getUpdates", 100);
+    api.updates(json!([text_update(2, 5, 2, "hello")]));
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert_eq!(api.methods(), ["getUpdates", "getUpdates"]);
+    assert_eq!(api.slot_refusals, ["sendMessage"]);
+    api.now = 100;
+    assert_eq!(
+        session.next_message(&mut api, &cfg).unwrap().content,
+        "hello"
+    );
+    api.now = RETRY_PAUSE_MS;
+    session.next_message(&mut api, &cfg);
+    assert_eq!(api.count("sendMessage"), 1);
+}
+
+#[test]
+fn a_busy_slot_leaves_the_poll_due_and_preserves_health_and_offset() {
+    let cfg = TelegramConfig {
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut api = Script {
+        single_slot: Some(Rc::new(())),
+        ..Script::default()
+    };
+    let mut session = session();
+    api.updates(json!([text_update(10, 5, 1, "first")]));
+    assert!(session.next_message(&mut api, &cfg).is_some());
+    let occupied = api.single_slot.clone();
+    for _ in 0..2 {
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        assert!(session.poller.due(api.now));
+        assert_eq!(session.poller.trouble(), None);
+        assert_eq!(session.health(api.now), Health::Healthy);
+    }
+    assert_eq!(api.slot_refusals, ["getUpdates", "getUpdates"]);
+    assert!(session.events.is_empty());
+    drop(occupied);
+    api.updates(json!([text_update(11, 5, 2, "second")]));
+    assert_eq!(
+        session.next_message(&mut api, &cfg).unwrap().content,
+        "second"
+    );
+    assert_eq!(api.bodies("getUpdates")[1]["offset"], 11);
+}
+
+#[test]
+fn approval_feedback_admits_both_operations_or_neither_when_full() {
+    let cfg = TelegramConfig {
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut session = session();
+    let mut api = Script::default();
+    for id in 1..=3 {
+        let prompt = id.to_string();
+        api.updates(json!([press(
+            id,
+            &format!("approval:{prompt}:approve"),
+            5,
+            5
+        )]));
+        assert_eq!(
+            session.request_approval(&mut api, &cfg, "5", &shell_request(), &prompt),
+            Ok(Decision::Approve)
+        );
+    }
+    for _ in 0..8 {
+        session.next_message(&mut api, &cfg);
+    }
+    let answered: Vec<_> = api
+        .bodies("answerCallbackQuery")
+        .iter()
+        .map(|b| b["callback_query_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(answered, ["cb1", "cb2"]);
+    assert_eq!(api.count("editMessageText"), 2);
+}
+
+#[test]
+fn a_cold_group_username_lookup_yields_until_the_next_listener_call() {
+    let cfg = TelegramConfig {
+        mention_only: true,
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut api = Script::default();
+    let mut session = session();
+    let mut message = text_update(1, 5, 1, "@topic_bot hello");
+    message["message"]["chat"] = json!({"type":"group","id":-7});
+    api.updates(json!([message]));
+    api.delay("getMe", 1);
+    api.answer("getMe", ok(json!({"username":"topic_bot"})));
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert_eq!(api.methods(), ["getUpdates", "getMe"]);
+    api.now = 500;
+    assert_eq!(
+        session.next_message(&mut api, &cfg).unwrap().content,
+        "@topic_bot hello"
+    );
+    assert_eq!(api.count("getMe"), 1);
+    assert_eq!(api.slept_ms, 0);
 }

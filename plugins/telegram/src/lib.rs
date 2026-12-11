@@ -9,7 +9,7 @@
 //!
 //! The host runs one call on an instance at a time and bounds each one, so
 //! `poll-message` starts a Bot API request or checks one already running.
-//! No receive-side network wait holds the export lock.
+//! Once headers arrive it may wait for body bytes until 25 ms after entry.
 //!
 //! The rules live in the pure modules below, covered by host tests; the
 //! component shim in this file performs the I/O they ask for. The public
@@ -22,6 +22,8 @@
 
 pub mod api;
 pub mod approval;
+#[cfg(any(target_family = "wasm", test))]
+mod body;
 pub mod format;
 pub mod outbound;
 pub mod poll;
@@ -247,7 +249,7 @@ mod component {
         use std::task::{Context, Waker};
         use std::time::{Duration, Instant};
 
-        use wasip2::clocks::monotonic_clock::subscribe_duration;
+        use wasip2::clocks::monotonic_clock::{now, subscribe_instant};
         use wasip2::http::outgoing_handler;
         use wasip2::http::types::{
             ErrorCode, Fields, Method, OutgoingBody, OutgoingRequest, RequestOptions, Scheme,
@@ -376,97 +378,57 @@ mod component {
             Ok((request, options))
         }
 
-        /// How long one `poll-message` may wait for receive-side I/O that is
-        /// already under way: an answer that has begun to arrive, or a file
-        /// or lookup that a received message cannot go on without. The
-        /// listener's next call can be half a second away, so finishing here
-        /// is what keeps a message from waiting for it. The instance is held
-        /// for at most this long.
-        pub const BRIEF_WAIT: Duration = Duration::from_millis(300);
+        // poll-message never waits for writes or headers, including file and
+        // username lookups. Once headers arrive, the first empty read asks
+        // the host for the bytes. All bodies may wait until 25 ms after call
+        // entry, or their own request deadline if earlier. The next call
+        // continues with the bytes and stream we already have.
+        const BODY_WAIT_NS: u64 = 25_000_000;
 
         thread_local! {
-            /// Until when the running call may wait as [`BRIEF_WAIT`]
-            /// describes. Unset outside `poll-message`.
-            static PATIENCE: Cell<Option<Instant>> = const { Cell::new(None) };
+            static CALL_DEADLINE: Cell<Option<u64>> = const { Cell::new(None) };
         }
 
-        /// Gives the running call its patience and takes it away when the
-        /// call ends.
-        pub struct Patient;
+        pub struct ReceiveTurn;
 
-        impl Patient {
-            pub fn for_this_call() -> Self {
-                PATIENCE.set(Some(Instant::now() + BRIEF_WAIT));
+        impl ReceiveTurn {
+            pub fn start() -> Self {
+                CALL_DEADLINE.set(Some(now().saturating_add(BODY_WAIT_NS)));
                 Self
             }
-        }
 
-        impl Drop for Patient {
-            fn drop(&mut self) {
-                PATIENCE.set(None);
+            pub fn time_left() -> bool {
+                CALL_DEADLINE.get().is_some_and(|until| now() < until)
             }
         }
 
-        /// Whether the running call may still wait.
-        pub fn patience_left() -> bool {
-            PATIENCE.get().is_some_and(|until| Instant::now() < until)
+        impl Drop for ReceiveTurn {
+            fn drop(&mut self) {
+                CALL_DEADLINE.set(None);
+            }
         }
 
-        /// Foreground exports may wait for I/O up to their deadline. A
-        /// receive-side export returns control to the listener, after at
-        /// most a brief wait.
-        struct Wait {
-            deadline: Instant,
-            alarm: Option<Pollable>,
-            /// Something already received is waiting for this answer.
-            wanted: bool,
-            /// Waits in a row that ended at once.
-            quick: Cell<u32>,
+        fn io_ready(io: &Pollable, deadline: u64) -> bool {
+            let timer = subscribe_instant(deadline);
+            poll(&[io, &timer]).as_slice() == [0]
         }
 
-        /// Waits in a row that may end at once before the call gives up
-        /// waiting on a request.
-        const MAX_QUICK_LOOKS: u32 = 16;
-
-        impl Wait {
-            /// What to do when `io` is not ready: `None` to look at it again
-            /// after a wait, or the result to return now. `arriving` says the
-            /// answer has started to come in.
-            fn pending<T>(
-                &self,
-                io: impl FnOnce() -> Pollable,
-                arriving: bool,
-            ) -> Option<Poll<Result<T, String>>> {
-                let now = Instant::now();
-                if let Some(alarm) = &self.alarm {
-                    let _ = poll(&[&io(), alarm]);
-                } else if (self.wanted || arriving) && self.quick.get() < MAX_QUICK_LOOKS {
-                    // Never past the request's own deadline, whatever the
-                    // call has left.
-                    let left = PATIENCE
-                        .get()
-                        .and_then(|until| until.min(self.deadline).checked_duration_since(now))
-                        .filter(|left| !left.is_zero());
-                    if let Some(left) = left {
-                        let timer = subscribe_duration(nanos(left));
-                        let _ = poll(&[&io(), &timer]);
-                        // I/O that says it is ready and then has nothing is
-                        // looked at a few times, not for the whole wait.
-                        if now.elapsed() < Duration::from_millis(1) {
-                            self.quick.set(self.quick.get() + 1);
-                        } else {
-                            self.quick.set(0);
-                        }
-                        if Instant::now() < self.deadline {
-                            return None;
-                        }
-                    }
-                }
-                Some(if Instant::now() >= self.deadline {
-                    Poll::Ready(Err("request timed out".to_string()))
-                } else {
-                    Poll::Pending
-                })
+        // Only foreground calls wait for a write or for response headers.
+        fn pending<T>(
+            foreground: bool,
+            deadline: u64,
+            io: impl FnOnce() -> Pollable,
+        ) -> Option<Poll<Result<T, String>>> {
+            if now() >= deadline {
+                return Some(Poll::Ready(Err("request timed out".into())));
+            }
+            if !foreground {
+                return Some(Poll::Pending);
+            }
+            if io_ready(&io(), deadline) && now() < deadline {
+                None
+            } else {
+                Some(Poll::Ready(Err("request timed out".into())))
             }
         }
 
@@ -479,14 +441,8 @@ mod component {
             payload: Option<Cow<'a, [u8]>>,
             limits: Limits,
             foreground: bool,
-            wanted: bool,
+            deadline: u64,
         ) -> Result<impl Future<Output = Result<Answer, String>> + 'a, String> {
-            let wait = Wait {
-                deadline: Instant::now() + limits.total,
-                alarm: foreground.then(|| subscribe_duration(nanos(limits.total))),
-                wanted,
-                quick: Cell::new(0),
-            };
             let (request, options) = prepare(verb, url, headers, &limits)?;
             let outgoing = request.body().map_err(|()| "request body unavailable")?;
             let future = outgoing_handler::handle(request, Some(options))
@@ -503,7 +459,7 @@ mod component {
                                 match stream.check_write() {
                                     Ok(0) => {
                                         if let Some(outcome) =
-                                            wait.pending(|| stream.subscribe(), false)
+                                            pending(foreground, deadline, || stream.subscribe())
                                         {
                                             return outcome;
                                         }
@@ -543,7 +499,7 @@ mod component {
                             );
                         }
                     }
-                    if let Some(outcome) = wait.pending(|| future.subscribe(), false) {
+                    if let Some(outcome) = pending(foreground, deadline, || future.subscribe()) {
                         return outcome;
                     }
                 })
@@ -560,26 +516,23 @@ mod component {
                     .map_err(|()| "response stream unavailable")?;
                 let mut body = Vec::new();
                 let read = poll_fn(|_| {
-                    // Bound imports and copying per tick, also for tiny chunks.
-                    for _ in 0..64 {
-                        match stream.read(64 * 1024) {
-                            Ok(chunk) if chunk.is_empty() => {
-                                // The headers are in, so the rest is on its way.
-                                if let Some(outcome) = wait.pending(|| stream.subscribe(), true) {
-                                    return outcome;
-                                }
-                            }
-                            Ok(chunk) if chunk.len() > limits.max_body - body.len() => {
-                                return Poll::Ready(Ok(true));
-                            }
-                            Ok(chunk) => body.extend_from_slice(&chunk),
-                            Err(StreamError::Closed) => return Poll::Ready(Ok(false)),
-                            Err(_) => {
-                                return Poll::Ready(Err("reading the response failed".to_string()))
-                            }
-                        }
-                    }
-                    Poll::Pending
+                    crate::body::read_body(
+                        &mut body,
+                        limits.max_body,
+                        deadline,
+                        if foreground {
+                            Some(deadline)
+                        } else {
+                            CALL_DEADLINE.get()
+                        },
+                        now,
+                        || match stream.read(64 * 1024) {
+                            Ok(chunk) => Ok(Some(chunk)),
+                            Err(StreamError::Closed) => Ok(None),
+                            Err(_) => Err("reading the response failed".into()),
+                        },
+                        |until| io_ready(&stream.subscribe(), until),
+                    )
                 })
                 .await;
                 drop(stream);
@@ -601,7 +554,7 @@ mod component {
             body: Option<&[u8]>,
             limits: &Limits,
         ) -> Result<Answer, String> {
-            let deadline = Instant::now() + limits.total;
+            let deadline = now().saturating_add(nanos(limits.total));
             let mut request = pin!(exchange(
                 verb,
                 url,
@@ -609,9 +562,9 @@ mod component {
                 body.map(Cow::Borrowed),
                 *limits,
                 true,
-                false
+                deadline
             )?);
-            while Instant::now() < deadline {
+            while now() < deadline {
                 if let Poll::Ready(answer) = request
                     .as_mut()
                     .poll(&mut Context::from_waker(Waker::noop()))
@@ -630,9 +583,8 @@ mod component {
             headers: &[(&str, &str)],
             body: Option<Vec<u8>>,
             limits: Limits,
-            wanted: bool,
         ) -> Result<Pending<Answer>, String> {
-            let deadline = Instant::now() + limits.total;
+            let deadline = now().saturating_add(nanos(limits.total));
             let mut request = Box::pin(exchange(
                 verb,
                 url,
@@ -640,10 +592,10 @@ mod component {
                 body.map(Cow::Owned),
                 limits,
                 false,
-                wanted,
+                deadline,
             )?);
             Ok(Box::pin(poll_fn(move |cx| {
-                if Instant::now() >= deadline {
+                if now() >= deadline {
                     Poll::Ready(Err("receive request timed out".to_string()))
                 } else {
                     request.as_mut().poll(cx)
@@ -699,6 +651,10 @@ mod component {
     }
 
     impl BotApi for Telegram<'_> {
+        fn receive_time_left(&self) -> bool {
+            http::ReceiveTurn::time_left()
+        }
+
         fn now_ms(&self) -> u64 {
             now_ms()
         }
@@ -748,9 +704,6 @@ mod component {
                 ],
                 Some(body.to_string().into_bytes()),
                 limits,
-                // The two lookups a received message is held for. Nothing
-                // else started here is worth holding the call for.
-                matches!(method, "getFile" | "getMe"),
             );
             let answer = match request {
                 Ok(request) => self.receive.track(request),
@@ -786,7 +739,6 @@ mod component {
                 &[("user-agent", USER_AGENT)],
                 None,
                 limits,
-                true,
             ) {
                 Ok(request) => self.receive.track(request),
                 Err(error) => return Box::pin(ready(Err(error))),
@@ -806,13 +758,6 @@ mod component {
             })
         }
     }
-
-    /// The reaction the host sets on a message it has accepted.
-    const ACCEPTED_MARK: &str = "👀";
-
-    /// Steps one `poll-message` takes on a message that is waiting for its
-    /// files, within the brief wait the call is allowed.
-    const MAX_STEPS_PER_CALL: u32 = 8;
 
     /// Run `work` with the current config and a Bot API client. The token is
     /// read here and dropped when `work` returns.
@@ -990,10 +935,9 @@ mod component {
             })?
         }
 
-        /// A queued message if one is ready; otherwise one bounded step: one
-        /// file of the next message, or one `getUpdates` when one is due.
+        /// Hand over one message after advancing ready receive work.
         fn poll_message() -> Option<InboundMessage> {
-            let _patient = http::Patient::for_this_call();
+            let _turn = http::ReceiveTurn::start();
             let idle =
                 with_instance(|instance| !instance.session.needs_service(now_ms())).unwrap_or(true);
             if idle {
@@ -1003,24 +947,7 @@ mod component {
                 |_| CALL_LIMIT,
                 |instance, cfg, api| {
                     instance.config_unavailable = false;
-                    let mut message = instance.session.next_message(api, cfg);
-                    // A message that is waiting for its files is worked on
-                    // for as long as this call may wait, one step at a time:
-                    // the listener's next call can be half a second away.
-                    // A failed attempt ends it: the next one is for a later
-                    // call, not for the same instant.
-                    let failures = instance.session.fetch_failures();
-                    let mut steps = 0;
-                    while message.is_none()
-                        && steps < MAX_STEPS_PER_CALL
-                        && instance.session.holds_a_message()
-                        && instance.session.fetch_failures() == failures
-                        && http::patience_left()
-                    {
-                        message = instance.session.next_message(api, cfg);
-                        steps += 1;
-                    }
-                    message
+                    instance.session.next_message(api, cfg)
                 },
             ) {
                 Ok(message) => message.map(to_wit),
@@ -1182,15 +1109,7 @@ mod component {
             message_id: String,
             emoji: String,
         ) -> Result<(), String> {
-            outbound(|instance, _, api| {
-                let reacted = outbound::add_reaction(api, &channel_id, &message_id, &emoji);
-                // The host's mark on a message it has accepted. While it
-                // streams the reply into a draft it shows no typing itself.
-                if emoji == ACCEPTED_MARK && instance.boot.drafts {
-                    instance.session.show_typing(&channel_id);
-                }
-                reacted
-            })?
+            outbound(|_, _, api| outbound::add_reaction(api, &channel_id, &message_id, &emoji))?
         }
 
         fn remove_reaction(

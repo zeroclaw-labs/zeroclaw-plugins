@@ -17,7 +17,7 @@ use crate::approval::{
     Request, ALREADY_RESOLVED, NOT_ACCEPTED, UNKNOWN_ACTION,
 };
 use crate::outbound::{
-    notice_body, register_commands, typing_body, username, Drafts, Fetch, FetchError, Target,
+    notice_body, register_commands, username, Drafts, Fetch, FetchError, Target,
 };
 use crate::poll::{Health, Notice, Poller};
 use crate::telegram::{
@@ -27,6 +27,14 @@ use crate::telegram::{
 
 /// How often the approval export checks its outstanding HTTP operation.
 pub const APPROVAL_POLL_MS: u64 = 50;
+/// Maximum files one listener call can finish on a single message.
+const MAX_FILES_PER_CALL: usize = 8;
+
+enum FileStep {
+    Advanced,
+    Waiting,
+}
+
 /// Attempts at one file before the message goes on without it.
 pub const MAX_FETCH_ATTEMPTS: u32 = 3;
 /// A sender who is not allowed is told so at most this often.
@@ -34,9 +42,11 @@ pub const STRANGER_NOTICE_GAP_MS: u64 = 60_000;
 /// Chats remembered for that gap. Past this many in a minute, the rest get
 /// no notice: a flood of strangers must not become a flood of sends.
 pub const MAX_STRANGERS: usize = 8;
-/// Typing indicators and notices waiting to go out. More than this are
-/// dropped: none of them is worth holding anything else up for.
+/// Outstanding side effects, including four places reserved for the answers
+/// and card edits that follow approval decisions.
 pub const MAX_EFFECTS: usize = 16;
+const APPROVAL_CAPACITY: usize = 4;
+const OTHER_CAPACITY: usize = MAX_EFFECTS - APPROVAL_CAPACITY;
 /// How long to wait before asking Telegram for the bot's username again.
 const USERNAME_RETRY_MS: u64 = 60_000;
 const COMMAND_RETRY_MS: u64 = 5_000;
@@ -91,8 +101,10 @@ pub struct Session {
     probing: bool,
     /// Identity lookup for a received batch that includes a gated group.
     lookup: Option<ReceiveCall>,
-    /// Callback notifications and card edits run between exports.
+    /// Private notices and answers to stale button presses.
     effects: VecDeque<ReceiveCall>,
+    /// The callback answer and card edit for each decision returned to the host.
+    approval_feedback: VecDeque<ReceiveCall>,
     commands: Option<Pending<ApiReply>>,
     command_attempts: u32,
     command_retry_at: Option<u64>,
@@ -102,6 +114,7 @@ pub struct Session {
     commands_done: bool,
     username_retry_at_ms: u64,
     fetch_attempts: u32,
+    fetch_retry_at_ms: u64,
 }
 
 impl Session {
@@ -146,6 +159,7 @@ impl Session {
     /// A slow long poll costs only this check on an idle listener tick.
     pub fn needs_service(&mut self, now_ms: u64) -> bool {
         if !self.effects.is_empty()
+            || !self.approval_feedback.is_empty()
             || self.commands.is_some()
             || !self.inbox.is_empty()
             || self.answer.is_some()
@@ -160,44 +174,62 @@ impl Session {
         self.poller.due(now_ms)
     }
 
-    /// A message has arrived and is waiting on something before it can be
-    /// handed over: its files, usually.
-    pub fn holds_a_message(&self) -> bool {
-        !self.inbox.is_empty()
-    }
-
-    /// Failed attempts at the file being fetched now.
-    pub fn fetch_failures(&self) -> u32 {
-        self.fetch_attempts
-    }
-
     /// Hand over one message, or advance the I/O needed to make one ready.
     pub fn next_message<A: BotApi>(
         &mut self,
         api: &mut A,
         cfg: &TelegramConfig,
     ) -> Option<Inbound> {
-        if let Some(effect) = self.effects.front_mut() {
+        let effect_queued = !self.effects.is_empty() || !self.approval_feedback.is_empty();
+        if self.inbox.is_empty() {
+            // A notice on a slow connection must not stop messages coming in.
+            self.pump(api, cfg, None, None);
+        }
+        let had_message = !self.inbox.is_empty();
+        let message = if had_message {
+            self.advance_message(api, cfg)
+        } else {
+            None
+        };
+        // Intake gets the first chance at a connection. Work enqueued by this
+        // batch can start on the next turn, after the next due getUpdates.
+        if effect_queued && api.receive_time_left() {
+            self.advance_effect(api);
+        }
+        if !had_message
+            && !self.inbox.gathering()
+            && self.lookup.is_none()
+            && api.receive_time_left()
+        {
+            self.advance_commands(api, cfg);
+        }
+        message
+    }
+
+    fn advance_effect(&mut self, api: &mut impl BotApi) {
+        let queue = if self.approval_feedback.is_empty() {
+            &mut self.effects
+        } else {
+            &mut self.approval_feedback
+        };
+        if let Some(effect) = queue.front_mut() {
             if effect.step(api).is_ready() {
-                self.effects.pop_front();
+                queue.pop_front();
             }
         }
-        if self.inbox.is_empty() {
-            // Not held up by what is still going out: a notice or a typing
-            // indicator on a slow connection must not stop messages coming in.
-            self.pump(api, cfg, None, None);
-            if self.front_is(|front| !cfg.download_media || front.media.is_empty()) {
-                return self.take();
+    }
+
+    fn advance_message(&mut self, api: &mut impl BotApi, cfg: &TelegramConfig) -> Option<Inbound> {
+        if self.front_is(|front| !cfg.download_media || front.media.is_empty()) {
+            return self.take();
+        }
+        for _ in 0..MAX_FILES_PER_CALL {
+            if !api.receive_time_left() || matches!(self.fetch_one(api, cfg), FileStep::Waiting) {
+                break;
             }
-        } else {
-            self.fetch_one(api, cfg);
             if self.front_is(|front| front.media.is_empty()) {
                 return self.take();
             }
-        }
-        // A pending or failed registration must never gate the receive pump.
-        if self.inbox.is_empty() && !self.inbox.gathering() && self.lookup.is_none() {
-            self.advance_commands(api, cfg);
         }
         None
     }
@@ -206,24 +238,10 @@ impl Session {
         self.inbox.front_mut().is_some_and(|front| test(front))
     }
 
-    /// Show "typing" where a message the host has accepted came from. The
-    /// host shows none while it streams a reply into a draft, and the
-    /// built-in channel shows it from the moment a message arrives. Sent
-    /// between calls, and only for a message the host took: a sender the
-    /// host turns away is shown nothing.
-    pub fn show_typing(&mut self, recipient: &str) {
-        if let Some(body) = typing_body(recipient) {
-            if self.effects.len() < MAX_EFFECTS {
-                self.effects
-                    .push_back(ReceiveCall::once("sendChatAction", body));
-            }
-        }
-    }
-
     /// Tell a sender who is not allowed how to be let in: in a private chat
     /// only, and not again within a minute.
     fn turn_away(&mut self, stranger: &Stranger, cfg: &TelegramConfig, now: u64) {
-        if !stranger.private {
+        if !stranger.private || self.effects.len() >= OTHER_CAPACITY {
             return;
         }
         self.strangers
@@ -248,6 +266,8 @@ impl Session {
     }
 
     fn take(&mut self) -> Option<Inbound> {
+        self.fetch = None;
+        self.fetch_retry_at_ms = 0;
         self.fetch_attempts = 0;
         let mut inbound = self.inbox.pop()?;
         for &id in &inbound.update_ids {
@@ -258,22 +278,16 @@ impl Session {
     }
 
     /// Fetch one file of the message at the front of the queue.
-    fn fetch_one<A: BotApi>(&mut self, api: &mut A, cfg: &TelegramConfig) {
-        let Some(front) = self.inbox.front_mut() else {
-            return;
-        };
-        if !cfg.download_media {
-            self.fetch = None;
-            front.media.clear();
-            return;
+    fn fetch_one<A: BotApi>(&mut self, api: &mut A, cfg: &TelegramConfig) -> FileStep {
+        if api.now_ms() < self.fetch_retry_at_ms {
+            return FileStep::Waiting;
         }
-        let Some(media) = front.media.first() else {
-            return;
-        };
+        let front = self.inbox.front_mut().expect("queued message");
+        let media = &front.media[0];
         let is_photo = media.kind == MediaKind::Photo;
         let fetch = self.fetch.get_or_insert_with(|| Fetch::new(media));
         let Poll::Ready(answer) = fetch.step(api, media, cfg.max_media_bytes()) else {
-            return;
+            return FileStep::Waiting;
         };
         self.fetch = None;
         let given_up = match answer {
@@ -284,14 +298,21 @@ impl Session {
                 front.attachments.push(attachment);
                 front.media.remove(0);
                 self.fetch_attempts = 0;
-                return;
+                self.fetch_retry_at_ms = 0;
+                return FileStep::Advanced;
             }
             Err(FetchError::Permanent(reason)) => reason,
-            Err(FetchError::Transient(reason)) if reason == PREEMPTED => return,
-            Err(FetchError::Transient(reason)) => {
+            Err(FetchError::Transient {
+                reason,
+                retry_in_ms,
+            }) => {
+                self.fetch_retry_at_ms = api.now_ms().saturating_add(retry_in_ms);
+                if reason == PREEMPTED {
+                    return FileStep::Waiting;
+                }
                 self.fetch_attempts += 1;
                 if self.fetch_attempts < MAX_FETCH_ATTEMPTS {
-                    return;
+                    return FileStep::Waiting;
                 }
                 reason
             }
@@ -304,10 +325,12 @@ impl Session {
             media.file_name
         );
         self.fetch_attempts = 0;
+        self.fetch_retry_at_ms = 0;
         self.events.push(Event::MediaSkipped {
             file_name: media.file_name,
             reason: given_up,
         });
+        FileStep::Advanced
     }
 
     /// Ask Telegram for updates if a request is due, and sort what comes
@@ -327,14 +350,7 @@ impl Session {
                 if !self.poller.due(now) {
                     return;
                 }
-                let mut timeout = self.poller.timeout_secs(self.inbox.gathering());
-                if let Some(left) = remaining_ms {
-                    timeout = timeout.min(left / 1000);
-                }
-                self.poll_started_ms = Some(now);
-                self.server_wait_ms = timeout * 1000;
-                self.probing = self.poller.probes();
-                self.updates = Some(api.begin("getUpdates", &self.poller.request(timeout)));
+                self.start_poll(api, now, remaining_ms);
             }
             if !self.collect_answer() {
                 return;
@@ -345,7 +361,8 @@ impl Session {
             return;
         }
         let answer = self.answer.take().expect("completed poll");
-        if matches!(&answer, Err(error) if error == PREEMPTED) {
+        if matches!(&answer, Err(error) if error == PREEMPTED || error == "ConnectionLimitReached")
+        {
             return;
         }
         let now = api.now_ms();
@@ -379,11 +396,13 @@ impl Session {
         };
         // Use the page actually returned. A poll adopted from an approval
         // can still contain older messages handed over while it was in flight.
-        let page_start = answer
+        let batch = answer
             .as_ref()
             .ok()
             .and_then(ApiReply::result)
-            .and_then(Value::as_array)
+            .and_then(Value::as_array);
+        let empty_answer = batch.is_some_and(Vec::is_empty);
+        let page_start = batch
             .filter(|batch| batch.len() >= crate::poll::POLL_LIMIT as usize)
             .and_then(|batch| {
                 batch
@@ -417,8 +436,29 @@ impl Session {
         if waiting.is_none() {
             if let Some(quiet_at) = self.inbox.next_album_check() {
                 self.poller.wait_for_album(quiet_at);
+            } else if empty_answer
+                && self.inbox.is_empty()
+                && self.poller.due(now)
+                && api.receive_time_left()
+            {
+                // Start just one successor. Drive its request body now and
+                // leave any immediate answer for the next listener call.
+                let started = api.now_ms();
+                self.start_poll(api, started, None);
+                self.collect_answer();
             }
         }
+    }
+
+    fn start_poll(&mut self, api: &mut impl BotApi, now: u64, remaining_ms: Option<u64>) {
+        let mut timeout = self.poller.timeout_secs(self.inbox.gathering());
+        if let Some(left) = remaining_ms {
+            timeout = timeout.min(left / 1000);
+        }
+        self.poll_started_ms = Some(now);
+        self.server_wait_ms = timeout * 1000;
+        self.probing = self.poller.probes();
+        self.updates = Some(api.begin("getUpdates", &self.poller.request(timeout)));
     }
 
     /// Returns false while a batch is waiting for the bot identity.
@@ -518,8 +558,7 @@ impl Session {
         }
     }
 
-    /// Answer a button press. Every press gets an answer, so Telegram stops
-    /// showing the button as busy.
+    /// Answer a button press so Telegram can clear the busy indicator.
     fn on_callback<A: BotApi>(
         &mut self,
         api: &mut A,
@@ -537,7 +576,7 @@ impl Session {
             }
             if in_prompt {
                 let _ = call_retrying(api, "answerCallbackQuery", &body);
-            } else {
+            } else if self.effects.len() < OTHER_CAPACITY {
                 self.effects
                     .push_back(ReceiveCall::new("answerCallbackQuery", body));
             }
@@ -567,13 +606,16 @@ impl Session {
         waiting.decision = Some(decision);
         // Only a later export on this store proves that the host received our
         // return. If it times out and discards us, no acceptance was shown.
-        self.effects.push_back(ReceiveCall::new(
+        if self.approval_feedback.len() + 2 > APPROVAL_CAPACITY {
+            return;
+        }
+        self.approval_feedback.push_back(ReceiveCall::new(
             "answerCallbackQuery",
             json!({
                 "callback_query_id": callback.id, "text": decision.label(),
             }),
         ));
-        self.effects.push_back(ReceiveCall::new(
+        self.approval_feedback.push_back(ReceiveCall::new(
             "editMessageText",
             json!({
                 "chat_id": waiting.chat_id, "message_id": waiting.message_id,

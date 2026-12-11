@@ -722,6 +722,11 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
     // After the checks above, so only a message this plugin would have
     // delivered earns its sender a notice.
     if !cfg.allowed_users.is_empty() && !is_user_allowed(&ids, &cfg.allowed_users) {
+        // A caption can contribute to an album, but only a supported media
+        // member makes the album deliverable and earns the sender a notice.
+        if album.is_some() && media.is_none() {
+            return Parsed::Skip;
+        }
         let chat = message.get("chat");
         let from_id = message
             .get("from")
@@ -731,10 +736,11 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
             chat_id,
             identity: ids.last().unwrap_or(sender).clone(),
             // Telegram's own word for it, and the chat is the sender's.
-            private: chat
-                .and_then(|chat| chat.get("type"))
-                .and_then(Value::as_str)
-                == Some("private")
+            private: chat_id > 0
+                && chat
+                    .and_then(|chat| chat.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("private")
                 && from_id == Some(chat_id),
         });
     }

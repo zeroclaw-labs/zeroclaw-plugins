@@ -95,7 +95,7 @@ example `'["a","b"]'`. The schema rejects keys it does not list.
 |---|---|---|---|
 | `bot_token` | string, secret, required |  | The token from [@BotFather](https://t.me/BotFather). |
 | `api_base_url` | URL | `https://api.telegram.org` | API origin. Override for a self-hosted Bot API server or a test mock, and grant that host. It receives the bot token: point it only at a host you trust. |
-| `allowed_users` | list of strings | no plugin-level gate | Usernames or numeric ids this instance listens to, on top of the host's peer groups. `["*"]` admits any sender with a usable username or numeric user id. Matching strips a leading `@` and ignores case. A sender it does not admit is told so, in a private chat and at most once a minute. |
+| `allowed_users` | list of strings | no plugin-level gate | Usernames or numeric ids this instance listens to, on top of the host's peer groups. `["*"]` admits any sender with a usable username or numeric user id. Matching strips a leading `@` and ignores case. A private sender outside the list can receive a best-effort notice once a minute. |
 | `unauthorized_message` | string | the built-in channel's notice | What that sender is told. `{identity}` becomes their numeric id. |
 | `sender_identity` | `username` or `id` | `username` | What a sender is reported as. `username` falls back to the numeric id. |
 | `mention_only` | boolean | `false` | In groups, deliver only messages that mention the bot or reply to one of its messages. Private chats are never gated. |
@@ -129,15 +129,14 @@ successful poll, a listener tick with no message to hand over can register
 the command menu. Registration yields to inbound delivery and gets up to
 three attempts per instance, spaced by at least five seconds after failure
 or longer if Telegram requests a flood wait. Subsequent polls ask Telegram
-to wait up to 30 seconds. One request serves all chats. The plugin leaves the HTTP operation
-in the warm instance and returns from `poll-message` whenever the network
-would block. Later calls collect the headers and body. A call waits up to
-0.3 s for an answer that has started to arrive, or for a file or lookup that
-a received message is held for, so those do not wait for the listener's next
-call. Nothing else holds a call, and the wait never outlasts the request's
-own deadline. Sending a reply,
-typing, reacting or finishing a draft can proceed during that wait, including
-when the host sends a message without a preceding inbound turn.
+to wait up to 30 seconds. One request serves all chats. The plugin keeps
+outstanding requests in the running instance. If a request would wait to
+write or receive headers, `poll-message` leaves it for the next call. This
+applies to file downloads and lookups too.
+Once headers arrive, the first read asks the host for the body bytes. The
+call may wait for those bytes until 25 ms after the call began, or until
+the request expires if that comes first. All responses in the call share
+that time. If it runs out, the next call continues reading the same body.
 
 On the pinned host the listener checks again after 50 to 500 ms while idle.
 A ready message still waits for that host tick. File transfers, username
@@ -152,7 +151,10 @@ successful poll and at least 700 ms since its last new member. One addressed cap
 group. A later message in the same chat waits for the album. Other chats
 can proceed. An early response containing only replays or no updates is
 paced by `poll_interval_ms`, capped at 700 ms while gathering. A full server wait
-counts toward this gap. Failed polls follow their own retry schedule.
+counts toward this gap. If an empty idle poll has paid the gap, its successor
+starts in the same listener call. A due intake request goes out before a
+queued notice or callback answer. If the connection slots are full, intake
+stays due at the same offset. Failed polls follow their own retry schedule.
 
 When `getUpdates` fails, the plugin logs the reason once, backs off, and logs
 once more when it works again. A single failure from the last row of the
@@ -188,6 +190,13 @@ that the plugin has handed to the host or deliberately skipped. An unfinished
 album, file download or message queued during approval holds that prefix
 back. A rebuild can replay a message already handed over while Telegram
 still retains it. The guest relies on Telegram to keep the unconfirmed work.
+
+Notices to private senders outside `allowed_users` are best effort. A running
+instance limits them to one per chat per minute and eight chats per minute.
+It drops notices when the queue is full. A rebuild loses the queue, the
+per-chat limits and the local update offset. A confirmed update can lose its
+queued notice. An unconfirmed update can be replayed and trigger a second
+notice even if Telegram already delivered the first.
 
 ### Sending
 
@@ -235,7 +244,9 @@ to the host, which uses them when its media pipeline is on
 (`media_pipeline.enabled`): images go to a vision model, audio is
 transcribed. Voice notes and audio are delivered only with `download_media`
 on. Only a structured Telegram `getFile` refusal with error code 400 or 403
-ends lookup immediately. Other lookup failures use the normal retry budget.
+ends lookup immediately. A transient failure ends work on that file for the
+current call. The next attempt waits 250 ms, or the delay Telegram specifies
+for a flood limit.
 A file that cannot be fetched after three tries, or is over
 `max_media_mb`, does not hold the message back: the message says which file
 is missing. Video, stickers and other kinds are not delivered, as in the
@@ -250,11 +261,8 @@ with any emoji Telegram offers as a reaction. The host's ✅ and ⚠️ marks ar
 not Telegram reactions and are skipped, so a handled message ends with no
 reaction, as with the built-in channel.
 
-With `stream_mode = "partial"` the host shows no typing while it writes into
-the draft, so the plugin sends one typing indicator when the host marks a
-message as accepted (its 👀). It goes to the forum topic the message came
-from; the built-in channel's does not arrive there. With
-`[channels].ack_reactions` off there is no mark and no indicator.
+With `stream_mode = "partial"`, the draft shows the reply as it is written.
+Setting 👀 on a message only changes its reaction.
 
 ### Streaming
 
