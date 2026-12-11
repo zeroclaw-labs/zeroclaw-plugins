@@ -95,7 +95,8 @@ example `'["a","b"]'`. The schema rejects keys it does not list.
 |---|---|---|---|
 | `bot_token` | string, secret, required |  | The token from [@BotFather](https://t.me/BotFather). |
 | `api_base_url` | URL | `https://api.telegram.org` | API origin. Override for a self-hosted Bot API server or a test mock, and grant that host. It receives the bot token: point it only at a host you trust. |
-| `allowed_users` | list of strings | no plugin-level gate | Usernames or numeric ids this instance listens to, on top of the host's peer groups. `["*"]` admits any sender with a usable username or numeric user id. Matching strips a leading `@` and ignores case. |
+| `allowed_users` | list of strings | no plugin-level gate | Usernames or numeric ids this instance listens to, on top of the host's peer groups. `["*"]` admits any sender with a usable username or numeric user id. Matching strips a leading `@` and ignores case. A sender it does not admit is told so, in a private chat and at most once a minute. |
+| `unauthorized_message` | string | the built-in channel's notice | What that sender is told. `{identity}` becomes their numeric id. |
 | `sender_identity` | `username` or `id` | `username` | What a sender is reported as. `username` falls back to the numeric id. |
 | `mention_only` | boolean | `false` | In groups, deliver only messages that mention the bot or reply to one of its messages. Private chats are never gated. |
 | `bot_username` | string | unset | The bot's username. Reported to the host as the bot's handle, which puts it in the agent's prompt. `mention_only` uses it; when it is unset the plugin asks Telegram. |
@@ -130,7 +131,10 @@ three attempts per instance, spaced by at least five seconds after failure
 or longer if Telegram requests a flood wait. Subsequent polls ask Telegram
 to wait up to 30 seconds. One request serves all chats. The plugin leaves the HTTP operation
 in the warm instance and returns from `poll-message` whenever the network
-would block. Later calls collect the headers and body. Sending a reply,
+would block. Later calls collect the headers and body. A call waits up to
+0.3 s for an answer that has started to arrive, or for a file or lookup that
+a received message is held for, so those do not wait for the listener's next
+call. Sending a reply,
 typing, reacting or finishing a draft can proceed during that wait, including
 when the host sends a message without a preceding inbound turn.
 
@@ -159,7 +163,7 @@ or a change in health, and counts as an outage from the second in a row.
 | 401 or 404 (wrong or revoked token) | stops polling and probes after 60 s, doubling up to 30 minutes |
 | 409 (another consumer, or a webhook is set) | retries after 35 s |
 | 429 | waits for `retry_after`, bounded to 1 s through 10 minutes |
-| 5xx, a non-API answer, or no answer | retries after 1 s, doubling up to 60 s |
+| 5xx, a non-API answer, or no answer | retries after 1 s, doubling up to 5 s (the built-in channel's fixed interval) |
 
 `/health` uses observed poll results. Success stays fresh for 90 seconds.
 A first probe still in flight has no success to report. The host gives its
@@ -245,6 +249,11 @@ with any emoji Telegram offers as a reaction. The host's ✅ and ⚠️ marks ar
 not Telegram reactions and are skipped, so a handled message ends with no
 reaction, as with the built-in channel.
 
+With `stream_mode = "partial"` the host shows no typing while it writes into
+the draft, so the plugin sends one typing indicator when it hands a message
+over, as the built-in channel does. It goes to the forum topic the message
+came from; the built-in channel's does not arrive there.
+
 ### Streaming
 
 With `stream_mode = "partial"` the reply is written into one message: a `...`
@@ -309,7 +318,9 @@ plugin. They are not planned for this package until that changes.
 - **Who is admitted.** The host matches one sender string exactly. The
   built-in channel matches the username and the id together, admits
   `trusted_groups`, and pairs a new account with `/bind`. None of that is
-  available; unknown senders get no notice.
+  available. The host drops a sender outside its peer groups without telling
+  the plugin, so the built-in channel's notice to that sender is sent only
+  for senders outside `allowed_users`: list the same people there.
 - **Shared and passive group sessions** (`per_user_session = false`,
   `passive_group_context`): history is always per sender.
 - **Voice.** No transcription inside the plugin and no spoken replies. With

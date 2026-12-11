@@ -52,6 +52,11 @@ pub struct TelegramConfig {
     /// anyone.
     #[serde(default)]
     pub allowed_users: Vec<String>,
+    /// What a sender `allowed_users` does not admit is told in a private
+    /// chat, with `{identity}` replaced by their numeric id. Unset: the
+    /// built-in channel's notice.
+    #[serde(default)]
+    pub unauthorized_message: Option<String>,
     /// Unset: replies are converted from Markdown to Telegram HTML, with a
     /// plain-text retry. `"plain"` sends text as is. Any other value is passed
     /// to Telegram as `parse_mode` with the text unchanged.
@@ -125,6 +130,7 @@ impl Default for TelegramConfig {
         Self {
             api_base_url: default_api_base_url(),
             allowed_users: Vec::new(),
+            unauthorized_message: None,
             parse_mode: None,
             mention_only: false,
             bot_username: None,
@@ -307,8 +313,68 @@ pub enum Parsed {
     /// `mention_only` could not be decided because the bot's username is not
     /// known yet. The message is dropped, as the built-in channel does.
     NeedsUsername,
+    /// A message from someone `allowed_users` does not admit.
+    NotAllowed(Stranger),
     /// Nothing this plugin delivers.
     Skip,
+}
+
+/// A sender `allowed_users` does not admit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stranger {
+    pub chat_id: i64,
+    /// Their numeric id when Telegram gave one, else their username.
+    pub identity: String,
+    /// The message came in a private chat.
+    pub private: bool,
+}
+
+/// What a sender who is not allowed is told: the operator's own text, or the
+/// built-in channel's.
+pub fn stranger_notice(cfg: &TelegramConfig, identity: &str) -> String {
+    match cfg
+        .unauthorized_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        Some(custom) => custom.replace("{identity}", identity),
+        None => format!(
+            "🔐 This bot requires operator approval.\n\nAsk the operator to authorize this \
+             Telegram account: {identity}\n\nAfter the operator authorizes it, send your message \
+             again."
+        ),
+    }
+}
+
+/// The image type a file's first bytes say it is, with its usual extension.
+pub fn sniff_image(data: &[u8]) -> Option<(&'static str, &'static str)> {
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(("image/jpeg", "jpg"))
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("image/png", "png"))
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some(("image/gif", "gif"))
+    } else if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        Some(("image/webp", "webp"))
+    } else {
+        None
+    }
+}
+
+impl Attachment {
+    /// Give a fetched picture the type and extension its bytes have. Telegram
+    /// sends photos as JPEG, but the host refuses a picture whose bytes do
+    /// not match the type it was announced with.
+    pub fn name_as_image(&mut self) {
+        let Some((mime, extension)) = sniff_image(&self.data) else {
+            return;
+        };
+        self.mime_type = Some(mime.to_string());
+        if let Some((stem, _)) = self.file_name.rsplit_once('.') {
+            self.file_name = format!("{stem}.{extension}");
+        }
+    }
 }
 
 /// The reply quote and forward attribution of a message.
@@ -619,10 +685,6 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
     let Some(sender) = sender else {
         return Parsed::Skip;
     };
-    if !cfg.allowed_users.is_empty() && !is_user_allowed(&ids, &cfg.allowed_users) {
-        return Parsed::Skip;
-    }
-
     let text = message
         .get("text")
         .and_then(Value::as_str)
@@ -650,6 +712,15 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
         && message.get("video").is_some();
     if text.is_none() && media.is_none() && !caption_only {
         return Parsed::Skip;
+    }
+    // After the check above, so only a message this plugin would have
+    // delivered earns its sender a notice.
+    if !cfg.allowed_users.is_empty() && !is_user_allowed(&ids, &cfg.allowed_users) {
+        return Parsed::NotAllowed(Stranger {
+            chat_id,
+            identity: ids.last().unwrap_or(sender).clone(),
+            private: chat_id > 0,
+        });
     }
     if let Some((media, _)) = &media {
         let audio = matches!(media.kind, MediaKind::Voice | MediaKind::Audio);

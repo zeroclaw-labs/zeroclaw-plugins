@@ -215,6 +215,16 @@ mod component {
                     "telegram: a message was delivered without one of its files",
                     json!({ "file_name": file_name, "reason": reason }),
                 ),
+                Event::SenderNotAllowed { identity } => log(
+                    LogLevel::Warn,
+                    PluginAction::Reject,
+                    None,
+                    "telegram: a sender who is not allowed wrote and was told so",
+                    json!({
+                        "sender": identity,
+                        "hint": "add the username or id to allowed_users and to the agent's peer group",
+                    }),
+                ),
                 Event::ApprovalNotAccepted => log(
                     LogLevel::Warn,
                     PluginAction::Reject,
@@ -230,6 +240,7 @@ mod component {
 
     mod http {
         use std::borrow::Cow;
+        use std::cell::Cell;
         use std::future::{poll_fn, Future};
         use std::pin::pin;
         use std::task::Poll;
@@ -365,23 +376,75 @@ mod component {
             Ok((request, options))
         }
 
+        /// How long one `poll-message` may wait for receive-side I/O that is
+        /// already under way: an answer that has begun to arrive, or a file
+        /// or lookup that a received message cannot go on without. The
+        /// listener's next call can be half a second away, so finishing here
+        /// is what keeps a message from waiting for it. The instance is held
+        /// for at most this long.
+        pub const BRIEF_WAIT: Duration = Duration::from_millis(300);
+
+        thread_local! {
+            /// Until when the running call may wait as [`BRIEF_WAIT`]
+            /// describes. Unset outside `poll-message`.
+            static PATIENCE: Cell<Option<Instant>> = const { Cell::new(None) };
+        }
+
+        /// Gives the running call its patience and takes it away when the
+        /// call ends.
+        pub struct Patient;
+
+        impl Patient {
+            pub fn for_this_call() -> Self {
+                PATIENCE.set(Some(Instant::now() + BRIEF_WAIT));
+                Self
+            }
+        }
+
+        impl Drop for Patient {
+            fn drop(&mut self) {
+                PATIENCE.set(None);
+            }
+        }
+
         /// Foreground exports may wait for I/O up to their deadline. A
-        /// receive-side export always returns control to the listener.
+        /// receive-side export returns control to the listener, after at
+        /// most a brief wait.
         struct Wait {
             deadline: Instant,
             alarm: Option<Pollable>,
+            /// Something already received is waiting for this answer.
+            wanted: bool,
         }
 
         impl Wait {
-            fn pending<T>(&self, io: impl FnOnce() -> Pollable) -> Poll<Result<T, String>> {
+            /// What to do when `io` is not ready: `None` to look at it again
+            /// after a wait, or the result to return now. `arriving` says the
+            /// answer has started to come in.
+            fn pending<T>(
+                &self,
+                io: impl FnOnce() -> Pollable,
+                arriving: bool,
+            ) -> Option<Poll<Result<T, String>>> {
+                let now = Instant::now();
                 if let Some(alarm) = &self.alarm {
                     let _ = poll(&[&io(), alarm]);
+                } else if (self.wanted || arriving) && now < self.deadline {
+                    let left = PATIENCE
+                        .get()
+                        .and_then(|until| until.checked_duration_since(now))
+                        .filter(|left| !left.is_zero());
+                    if let Some(left) = left {
+                        let timer = subscribe_duration(nanos(left));
+                        let _ = poll(&[&io(), &timer]);
+                        return None;
+                    }
                 }
-                if Instant::now() >= self.deadline {
+                Some(if Instant::now() >= self.deadline {
                     Poll::Ready(Err("request timed out".to_string()))
                 } else {
                     Poll::Pending
-                }
+                })
             }
         }
 
@@ -394,10 +457,12 @@ mod component {
             payload: Option<Cow<'a, [u8]>>,
             limits: Limits,
             foreground: bool,
+            wanted: bool,
         ) -> Result<impl Future<Output = Result<Answer, String>> + 'a, String> {
             let wait = Wait {
                 deadline: Instant::now() + limits.total,
                 alarm: foreground.then(|| subscribe_duration(nanos(limits.total))),
+                wanted,
             };
             let (request, options) = prepare(verb, url, headers, &limits)?;
             let outgoing = request.body().map_err(|()| "request body unavailable")?;
@@ -411,11 +476,21 @@ mod component {
                             .map_err(|()| "request stream unavailable")?;
                         let mut rest: &[u8] = bytes;
                         while !rest.is_empty() {
-                            let n = poll_fn(|_| match stream.check_write() {
-                                Ok(0) => wait.pending(|| stream.subscribe()),
-                                Ok(n) => Poll::Ready(Ok(n)),
-                                Err(_) => {
-                                    Poll::Ready(Err("writing the request failed".to_string()))
+                            let n = poll_fn(|_| loop {
+                                match stream.check_write() {
+                                    Ok(0) => {
+                                        if let Some(outcome) =
+                                            wait.pending(|| stream.subscribe(), false)
+                                        {
+                                            return outcome;
+                                        }
+                                    }
+                                    Ok(n) => return Poll::Ready(Ok(n)),
+                                    Err(_) => {
+                                        return Poll::Ready(Err(
+                                            "writing the request failed".to_string()
+                                        ))
+                                    }
                                 }
                             })
                             .await?;
@@ -437,7 +512,7 @@ mod component {
                     drop(outgoing);
                 }
                 let headers_ready = future.subscribe();
-                let response = poll_fn(|_| {
+                let response = poll_fn(|_| loop {
                     if headers_ready.ready() {
                         if let Some(result) = future.get() {
                             return Poll::Ready(
@@ -445,7 +520,9 @@ mod component {
                             );
                         }
                     }
-                    wait.pending(|| future.subscribe())
+                    if let Some(outcome) = wait.pending(|| future.subscribe(), false) {
+                        return outcome;
+                    }
                 })
                 .await?
                 .map_err(|error| error_name(&error))?;
@@ -464,7 +541,10 @@ mod component {
                     for _ in 0..64 {
                         match stream.read(64 * 1024) {
                             Ok(chunk) if chunk.is_empty() => {
-                                return wait.pending(|| stream.subscribe())
+                                // The headers are in, so the rest is on its way.
+                                if let Some(outcome) = wait.pending(|| stream.subscribe(), true) {
+                                    return outcome;
+                                }
                             }
                             Ok(chunk) if chunk.len() > limits.max_body - body.len() => {
                                 return Poll::Ready(Ok(true));
@@ -505,7 +585,8 @@ mod component {
                 headers,
                 body.map(Cow::Borrowed),
                 *limits,
-                true
+                true,
+                false
             )?);
             while Instant::now() < deadline {
                 if let Poll::Ready(answer) = request
@@ -526,6 +607,7 @@ mod component {
             headers: &[(&str, &str)],
             body: Option<Vec<u8>>,
             limits: Limits,
+            wanted: bool,
         ) -> Result<Pending<Answer>, String> {
             let deadline = Instant::now() + limits.total;
             let mut request = Box::pin(exchange(
@@ -535,6 +617,7 @@ mod component {
                 body.map(Cow::Owned),
                 limits,
                 false,
+                wanted,
             )?);
             Ok(Box::pin(poll_fn(move |cx| {
                 if Instant::now() >= deadline {
@@ -642,6 +725,12 @@ mod component {
                 ],
                 Some(body.to_string().into_bytes()),
                 limits,
+                // Nobody waits on the answer to these three. Anything else
+                // started here is a lookup a received message is held for.
+                !matches!(
+                    method,
+                    "getUpdates" | "setMyCommands" | "answerCallbackQuery"
+                ),
             );
             let answer = match request {
                 Ok(request) => self.receive.track(request),
@@ -677,6 +766,7 @@ mod component {
                 &[("user-agent", USER_AGENT)],
                 None,
                 limits,
+                true,
             ) {
                 Ok(request) => self.receive.track(request),
                 Err(error) => return Box::pin(ready(Err(error))),
@@ -876,6 +966,7 @@ mod component {
         /// A queued message if one is ready; otherwise one bounded step: one
         /// file of the next message, or one `getUpdates` when one is due.
         fn poll_message() -> Option<InboundMessage> {
+            let _patient = http::Patient::for_this_call();
             let idle =
                 with_instance(|instance| !instance.session.needs_service(now_ms())).unwrap_or(true);
             if idle {

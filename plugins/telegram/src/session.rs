@@ -16,16 +16,24 @@ use crate::approval::{
     check_chat, keyboard, may_decide, parse_callback_data, resolved_text, timed_out_text, Decision,
     Request, ALREADY_RESOLVED, NOT_ACCEPTED, UNKNOWN_ACTION,
 };
-use crate::outbound::{register_commands, username, Drafts, Fetch, FetchError, Target};
+use crate::outbound::{
+    notice_body, register_commands, typing_body, username, Drafts, Fetch, FetchError, Target,
+};
 use crate::poll::{Health, Notice, Poller};
 use crate::telegram::{
-    parse_update, BotIdentity, Callback, Inbound, Inbox, Parsed, TelegramConfig, ALBUM_SETTLE_MS,
+    parse_update, stranger_notice, BotIdentity, Callback, Inbound, Inbox, MediaKind, Parsed,
+    Stranger, StreamMode, TelegramConfig, ALBUM_SETTLE_MS,
 };
 
 /// How often the approval export checks its outstanding HTTP operation.
 pub const APPROVAL_POLL_MS: u64 = 50;
 /// Attempts at one file before the message goes on without it.
 pub const MAX_FETCH_ATTEMPTS: u32 = 3;
+/// A sender who is not allowed is told so at most this often.
+pub const STRANGER_NOTICE_GAP_MS: u64 = 60_000;
+/// Chats remembered for that gap. Past this many in a minute, the rest get
+/// no notice: a flood of strangers must not become a flood of sends.
+pub const MAX_STRANGERS: usize = 32;
 /// How long to wait before asking Telegram for the bot's username again.
 const USERNAME_RETRY_MS: u64 = 60_000;
 const COMMAND_RETRY_MS: u64 = 5_000;
@@ -46,6 +54,11 @@ pub enum Event {
     },
     /// Someone who may not decide pressed an approval button.
     ApprovalNotAccepted,
+    /// A sender `allowed_users` does not admit wrote in a private chat and
+    /// was told so.
+    SenderNotAllowed {
+        identity: String,
+    },
 }
 
 /// An approval prompt that is waiting for a press.
@@ -71,6 +84,8 @@ pub struct Session {
     answer: Option<Result<ApiReply, String>>,
     poll_started_ms: Option<u64>,
     server_wait_ms: u64,
+    /// The open request is the zero-wait probe that starts or resumes polling.
+    probing: bool,
     /// Identity lookup for a received batch that includes a gated group.
     lookup: Option<ReceiveCall>,
     /// Callback notifications and card edits run between exports.
@@ -79,6 +94,8 @@ pub struct Session {
     command_attempts: u32,
     command_retry_at: Option<u64>,
     fetch: Option<Fetch>,
+    /// Private chats whose sender was recently told they are not allowed.
+    strangers: VecDeque<(i64, u64)>,
     commands_done: bool,
     username_retry_at_ms: u64,
     fetch_attempts: u32,
@@ -156,12 +173,12 @@ impl Session {
                 self.pump(api, cfg, None, None);
             }
             if self.front_is(|front| !cfg.download_media || front.media.is_empty()) {
-                return self.take();
+                return self.hand_over(cfg);
             }
         } else {
             self.fetch_one(api, cfg);
             if self.front_is(|front| front.media.is_empty()) {
-                return self.take();
+                return self.hand_over(cfg);
             }
         }
         // A pending or failed registration must never gate the receive pump.
@@ -173,6 +190,48 @@ impl Session {
 
     fn front_is(&mut self, test: impl FnOnce(&Inbound) -> bool) -> bool {
         self.inbox.front_mut().is_some_and(|front| test(front))
+    }
+
+    /// Give the front message to the host.
+    fn hand_over(&mut self, cfg: &TelegramConfig) -> Option<Inbound> {
+        let inbound = self.take()?;
+        if cfg.stream_mode == StreamMode::Partial {
+            // While it streams into a draft the host shows no typing, and the
+            // built-in channel shows it from the moment a message arrives.
+            // Sent between calls, so the message itself does not wait for it.
+            if let Some(body) = typing_body(&inbound.reply_target) {
+                self.effects
+                    .push_back(ReceiveCall::new("sendChatAction", body));
+            }
+        }
+        Some(inbound)
+    }
+
+    /// Tell a sender who is not allowed how to be let in: in a private chat
+    /// only, and not again within a minute.
+    fn turn_away(&mut self, stranger: &Stranger, cfg: &TelegramConfig, now: u64) {
+        if !stranger.private {
+            return;
+        }
+        self.strangers
+            .retain(|(_, at)| now.saturating_sub(*at) < STRANGER_NOTICE_GAP_MS);
+        if self.strangers.len() >= MAX_STRANGERS
+            || self
+                .strangers
+                .iter()
+                .any(|(chat, _)| *chat == stranger.chat_id)
+        {
+            return;
+        }
+        self.strangers.push_back((stranger.chat_id, now));
+        let notice = stranger_notice(cfg, &stranger.identity);
+        self.effects.push_back(ReceiveCall::new(
+            "sendMessage",
+            notice_body(stranger.chat_id, &notice),
+        ));
+        self.events.push(Event::SenderNotAllowed {
+            identity: stranger.identity.clone(),
+        });
     }
 
     fn take(&mut self) -> Option<Inbound> {
@@ -198,13 +257,17 @@ impl Session {
         let Some(media) = front.media.first() else {
             return;
         };
+        let is_photo = media.kind == MediaKind::Photo;
         let fetch = self.fetch.get_or_insert_with(|| Fetch::new(media));
         let Poll::Ready(answer) = fetch.step(api, media, cfg.max_media_bytes()) else {
             return;
         };
         self.fetch = None;
         let given_up = match answer {
-            Ok(attachment) => {
+            Ok(mut attachment) => {
+                if is_photo {
+                    attachment.name_as_image();
+                }
                 front.attachments.push(attachment);
                 front.media.remove(0);
                 self.fetch_attempts = 0;
@@ -257,6 +320,7 @@ impl Session {
                 }
                 self.poll_started_ms = Some(now);
                 self.server_wait_ms = timeout * 1000;
+                self.probing = self.poller.probes();
                 self.updates = Some(api.begin("getUpdates", &self.poller.request(timeout)));
             }
             if !self.collect_answer() {
@@ -292,6 +356,14 @@ impl Session {
         } else {
             interval_ms
         };
+        // A probe that Telegram answered has not waited for anything yet, so
+        // the request that does wait follows it at once. If that one comes
+        // back empty straight away, the gap above applies to the next.
+        let interval_ms = if self.probing && matches!(&answer, Ok(reply) if reply.ok()) {
+            0
+        } else {
+            interval_ms
+        };
         // Use the page actually returned. A poll adopted from an approval
         // can still contain older messages handed over while it was in flight.
         let page_start = answer
@@ -315,6 +387,10 @@ impl Session {
                 Parsed::Callback(callback) => {
                     self.on_callback(api, cfg, &callback, waiting.as_deref_mut());
                     self.poller.complete(id);
+                }
+                Parsed::NotAllowed(stranger) => {
+                    self.poller.complete(id);
+                    self.turn_away(&stranger, cfg, now);
                 }
                 Parsed::NeedsUsername | Parsed::Skip => self.poller.complete(id),
             }

@@ -15,9 +15,11 @@ use crate::api::ApiReply;
 /// Updates asked for per request.
 pub const POLL_LIMIT: u32 = 100;
 /// Backoff after a failed request: doubles from the floor to the ceiling and
-/// resets on the first success.
+/// resets on the first success. The ceiling is the built-in channel's fixed
+/// retry interval, so the plugin is never slower than it to find that the API
+/// is back, and is quicker after a short failure.
 pub const BACKOFF_FLOOR_MS: u64 = 1_000;
-pub const BACKOFF_CEILING_MS: u64 = 60_000;
+pub const BACKOFF_CEILING_MS: u64 = 5_000;
 /// A refused token is probed after the first delay, doubling up to the
 /// ceiling for as long as Telegram keeps refusing it.
 pub const PARK_FIRST_PROBE_MS: u64 = 60_000;
@@ -209,8 +211,14 @@ impl Poller {
 
     /// Start with a short probe for health and command registration. While
     /// gathering an album a later successful poll must witness its quiet time.
+    /// Whether the next request is a probe: the first one, or the first
+    /// after a failure.
+    pub fn probes(&self) -> bool {
+        !self.answered || self.trouble.is_some()
+    }
+
     pub fn timeout_secs(&self, gathering: bool) -> u64 {
-        if !self.answered || self.trouble.is_some() {
+        if self.probes() {
             0
         } else if gathering {
             1

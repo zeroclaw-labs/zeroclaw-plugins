@@ -56,6 +56,11 @@ type = "string"
 # In groups, deliver only messages that mention the bot or reply to it.
 [config_schema.properties.mention_only]
 type = "boolean"
+# What a sender outside allowed_users is told in a private chat. "{identity}"
+# becomes their numeric id. Unset: the built-in channel's notice.
+[config_schema.properties.unauthorized_message]
+type = "string"
+maxLength = 1000
 # The bot's username. Reported to the host as the bot's handle.
 [config_schema.properties.bot_username]
 type = "string"

@@ -79,6 +79,23 @@ fn text_body(target: &Target<'_>, text: &str, parse_mode: Option<&str>) -> Value
     body
 }
 
+/// The message that tells a sender they are not allowed, for a private chat.
+pub fn notice_body(chat_id: i64, notice: &str) -> Value {
+    json!({
+        "chat_id": chat_id.to_string(),
+        "text": markdown_to_html(notice),
+        "parse_mode": "HTML",
+    })
+}
+
+/// "Typing" in the chat or topic a message came from.
+pub fn typing_body(recipient: &str) -> Option<Value> {
+    let target = Target::parse(recipient).ok()?;
+    let mut body = target.body();
+    body["action"] = json!("typing");
+    Some(body)
+}
+
 enum Posted {
     Sent,
     /// Telegram's flood limit, after the retries that fit in the call.

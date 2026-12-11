@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 use telegram::telegram::{
     bot_id_from_token, contains_bot_mention, is_user_allowed, parse_message_id, parse_update,
-    split_recipient, BotIdentity, Inbox, Message, Parsed, SenderIdentity, StreamMode,
+    split_recipient, BotIdentity, Inbox, Message, Parsed, SenderIdentity, Stranger, StreamMode,
     TelegramConfig, TextStyle,
 };
 
@@ -219,9 +219,15 @@ fn allowed_users_gates_by_username_or_id() {
         parse_update(&private_text("hi", 77, 1, Some("carol")), &cfg, &bot()),
         Parsed::Message(_)
     ));
+    // Someone else is not delivered. The result says who and where, so they
+    // can be told how to be let in.
     assert_eq!(
         parse_update(&private_text("hi", 5, 1, Some("mallory")), &cfg, &bot()),
-        Parsed::Skip
+        Parsed::NotAllowed(Stranger {
+            chat_id: 5,
+            identity: "5".to_string(),
+            private: true,
+        })
     );
     assert!(is_user_allowed(&["anyone".to_string()], &["*".to_string()]));
     assert!(!is_user_allowed(&["anyone".to_string()], &[]));

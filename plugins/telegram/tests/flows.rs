@@ -23,8 +23,10 @@ use telegram::poll::{
     Health, Notice, Poller, Trouble, BACKOFF_CEILING_MS, CONFLICT_RETRY_MS, HEALTH_STALE_MS,
     IDLE_TIMEOUT_SECS, PARK_FIRST_PROBE_MS, PARK_MAX_PROBE_MS,
 };
-use telegram::session::{Event, Session, MAX_FETCH_ATTEMPTS};
-use telegram::telegram::{Attachment, BotIdentity, TelegramConfig, TextStyle};
+use telegram::session::{Event, Session, MAX_FETCH_ATTEMPTS, STRANGER_NOTICE_GAP_MS};
+use telegram::telegram::{
+    sniff_image, Attachment, BotIdentity, StreamMode, TelegramConfig, TextStyle,
+};
 
 type Answer = Result<ApiReply, String>;
 /// One upload: the method, its form fields, and `field:file name`.
@@ -240,8 +242,9 @@ fn immediate_empty_answers_are_spaced_by_the_interval() {
         api.now = step * 100; // the host asks ten times a second
         assert!(session.next_message(&mut api, &cfg).is_none());
     }
-    // 4 s of asking at the default 1 s interval: 0, 1000, 2000, 3000.
-    assert_eq!(api.count("getUpdates"), 4);
+    // 4 s of asking. The probe at 0 is followed at once by the first request
+    // that waits; after that the default 1 s interval: 100, 1100, 2100, 3100.
+    assert_eq!(api.count("getUpdates"), 5);
     assert_eq!(
         api.bodies("getUpdates")[0],
         &json!({ "offset": 0, "limit": 100, "timeout": 0, "allowed_updates": ["message", "callback_query"] })
@@ -388,9 +391,9 @@ fn transport_and_server_errors_back_off_exponentially() {
             1_000,
             2_000,
             4_000,
-            8_000,
-            16_000,
-            32_000,
+            BACKOFF_CEILING_MS,
+            BACKOFF_CEILING_MS,
+            BACKOFF_CEILING_MS,
             BACKOFF_CEILING_MS,
             BACKOFF_CEILING_MS
         ]
@@ -1217,8 +1220,8 @@ fn an_approval_is_asked_with_buttons_and_answered_by_a_press() {
             "reply_markup": { "inline_keyboard": [] },
         })]
     );
-    // An immediate empty answer keeps the one-second request spacing.
-    assert_eq!(api.slept_ms, 1_000);
+    // The probe is followed at once by the request that waits for the press.
+    assert_eq!(api.slept_ms, 50);
     assert_eq!(api.bodies("getUpdates")[1]["timeout"], 19);
 }
 
@@ -1478,9 +1481,10 @@ fn a_lone_poll_failure_is_retried_quietly() {
 
 #[test]
 fn slow_requests_do_not_run_back_to_back() {
-    // Each request takes 800 ms, as it does over a real connection. The gap
-    // counts from the answer, so there is one request every 1.8 s, not one a
-    // second with the instance busy most of the time.
+    // Each request takes 800 ms, as it does over a real connection, and is
+    // answered empty. The first request that waits follows the probe at once.
+    // After that the gap counts from the answer, so there is one request
+    // every 1.8 s, not one a second with the instance busy most of the time.
     let cfg = TelegramConfig {
         register_commands: false,
         ..TelegramConfig::default()
@@ -1495,7 +1499,7 @@ fn slow_requests_do_not_run_back_to_back() {
         session.next_message(&mut api, &cfg);
     }
     let starts: Vec<u64> = api.calls.iter().map(|(at, _, _)| *at).collect();
-    assert_eq!(starts, vec![0, 1_800, 3_600, 5_400, 7_200, 9_000]);
+    assert_eq!(starts, vec![0, 800, 2_600, 4_400, 6_200, 8_000, 9_800]);
 }
 
 #[test]
@@ -2358,4 +2362,184 @@ fn an_album_reply_uses_its_shared_caption_and_needs_a_supported_member() {
         assert_eq!(album.is_some(), has_photo);
         assert_eq!(session.poller.offset(), 3);
     }
+}
+
+// ── what the comparison with the built-in channel showed ─────────────────────
+
+#[test]
+fn a_sender_who_is_not_allowed_is_told_once_in_a_private_chat() {
+    let cfg = TelegramConfig {
+        allowed_users: vec!["alice".to_string()],
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut api = Script::default();
+    let mut session = session();
+    // Twice from one stranger in private, once in a group, once from Alice.
+    api.updates(json!([
+        text_update(1, 2002, 1, "let me in"),
+        text_update(2, 2002, 2, "hello?"),
+        {"update_id": 3, "message": {"message_id": 3, "date": 0, "text": "anyone",
+            "from": {"id": 2002}, "chat": {"id": -100500, "type": "supergroup"}}},
+        {"update_id": 4, "message": {"message_id": 4, "date": 0, "text": "hi",
+            "from": {"id": 7, "username": "alice"}, "chat": {"id": 7, "type": "private"}}},
+    ]));
+    let mut handed = Vec::new();
+    for step in 0..8 {
+        api.now = step * 100;
+        handed.extend(session.next_message(&mut api, &cfg).map(|m| m.content));
+    }
+    assert_eq!(handed, vec!["hi"]);
+    let notices = api.bodies("sendMessage");
+    assert_eq!(notices.len(), 1, "one notice, not one per message");
+    assert_eq!(notices[0]["chat_id"], "2002");
+    assert_eq!(notices[0]["parse_mode"], "HTML");
+    assert_eq!(
+        notices[0]["text"],
+        "🔐 This bot requires operator approval.\n\nAsk the operator to authorize this Telegram \
+         account: 2002\n\nAfter the operator authorizes it, send your message again."
+    );
+    assert_eq!(
+        session
+            .events
+            .iter()
+            .filter(
+                |event| matches!(event, Event::SenderNotAllowed { identity } if identity == "2002")
+            )
+            .count(),
+        1
+    );
+
+    // A minute later the same person is told again, in the operator's words.
+    let cfg = TelegramConfig {
+        unauthorized_message: Some("Ask Jo to add {identity}.".to_string()),
+        ..cfg
+    };
+    api.now = STRANGER_NOTICE_GAP_MS + 1_000;
+    api.updates(json!([text_update(5, 2002, 5, "still here")]));
+    for step in 0..6 {
+        api.now += step * 100;
+        assert!(session.next_message(&mut api, &cfg).is_none());
+    }
+    assert_eq!(api.bodies("sendMessage")[1]["text"], "Ask Jo to add 2002.");
+}
+
+#[test]
+fn without_allowed_users_nobody_is_turned_away_here() {
+    // The host's peer groups are the gate then, and the plugin cannot see them.
+    let cfg = TelegramConfig {
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut api = Script::default();
+    let mut session = session();
+    api.updates(json!([text_update(1, 2002, 1, "let me in")]));
+    assert_eq!(
+        session.next_message(&mut api, &cfg).unwrap().content,
+        "let me in"
+    );
+    assert_eq!(api.count("sendMessage"), 0);
+}
+
+#[test]
+fn a_streaming_channel_shows_typing_as_soon_as_a_message_is_handed_over() {
+    let streaming = TelegramConfig {
+        stream_mode: StreamMode::Partial,
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut api = Script::default();
+    let mut session = session();
+    api.updates(json!([
+        {"update_id": 1, "message": {"message_id": 1, "date": 0, "text": "in a topic",
+            "is_topic_message": true, "message_thread_id": 77,
+            "from": {"id": 5}, "chat": {"id": -100700, "type": "supergroup"}}},
+    ]));
+    // The message is handed over first; typing goes out on the calls after.
+    assert_eq!(
+        session.next_message(&mut api, &streaming).unwrap().content,
+        "in a topic"
+    );
+    assert_eq!(api.count("sendChatAction"), 0);
+    for _ in 0..3 {
+        api.now += 50;
+        session.next_message(&mut api, &streaming);
+    }
+    let typing = api.bodies("sendChatAction");
+    assert_eq!(typing.len(), 1);
+    assert_eq!(typing[0]["chat_id"], "-100700");
+    assert_eq!(
+        typing[0]["message_thread_id"].to_string().trim_matches('"'),
+        "77"
+    );
+    assert_eq!(typing[0]["action"], "typing");
+
+    // With streaming off the host's own typing loop covers it.
+    let plain = TelegramConfig {
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut api = Script::default();
+    let mut session = self::session();
+    api.updates(json!([text_update(1, 5, 1, "hello")]));
+    assert!(session.next_message(&mut api, &plain).is_some());
+    for _ in 0..3 {
+        api.now += 50;
+        session.next_message(&mut api, &plain);
+    }
+    assert_eq!(api.count("sendChatAction"), 0);
+}
+
+#[test]
+fn a_fetched_photo_is_named_for_what_its_bytes_are() {
+    let mut png = Attachment {
+        file_name: "photo_5_1.jpg".to_string(),
+        mime_type: Some("image/jpeg".to_string()),
+        data: b"\x89PNG\r\n\x1a\n rest of the file".to_vec(),
+    };
+    png.name_as_image();
+    assert_eq!(
+        (png.file_name.as_str(), png.mime_type.as_deref()),
+        ("photo_5_1.png", Some("image/png"))
+    );
+    assert_eq!(
+        sniff_image(&[0xFF, 0xD8, 0xFF, 0xE0]),
+        Some(("image/jpeg", "jpg"))
+    );
+    assert_eq!(sniff_image(b"GIF89a..."), Some(("image/gif", "gif")));
+    assert_eq!(
+        sniff_image(b"RIFF\0\0\0\0WEBPVP8 "),
+        Some(("image/webp", "webp"))
+    );
+    // Bytes that say nothing leave the name and type as Telegram gave them.
+    let mut other = Attachment {
+        file_name: "photo_5_2.jpg".to_string(),
+        mime_type: Some("image/jpeg".to_string()),
+        data: b"not a picture".to_vec(),
+    };
+    other.name_as_image();
+    assert_eq!(other.file_name, "photo_5_2.jpg");
+    assert_eq!(sniff_image(b"RIFF"), None);
+}
+
+#[test]
+fn the_first_long_poll_follows_the_probe_at_once() {
+    let cfg = TelegramConfig {
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut api = Script::default();
+    let mut session = session();
+    // The probe is answered empty. Nothing has waited on Telegram yet, so the
+    // request that does wait starts on the very next call, not a second later.
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    api.now += 10;
+    api.delay("getUpdates", 30_000);
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    let polls = api.bodies("getUpdates");
+    assert_eq!(polls.len(), 2);
+    assert_eq!(
+        (polls[0]["timeout"].as_u64(), polls[1]["timeout"].as_u64()),
+        (Some(0), Some(30))
+    );
 }
