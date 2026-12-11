@@ -407,6 +407,11 @@ mod component {
             }
         }
 
+        /// Whether the running call may still wait.
+        pub fn patience_left() -> bool {
+            PATIENCE.get().is_some_and(|until| Instant::now() < until)
+        }
+
         /// Foreground exports may wait for I/O up to their deadline. A
         /// receive-side export returns control to the listener, after at
         /// most a brief wait.
@@ -787,6 +792,10 @@ mod component {
         }
     }
 
+    /// Steps one `poll-message` takes on a message that is waiting for its
+    /// files, within the brief wait the call is allowed.
+    const MAX_STEPS_PER_CALL: u32 = 8;
+
     /// Run `work` with the current config and a Bot API client. The token is
     /// read here and dropped when `work` returns.
     fn with_api<R>(
@@ -976,7 +985,20 @@ mod component {
                 |_| CALL_LIMIT,
                 |instance, cfg, api| {
                     instance.config_unavailable = false;
-                    instance.session.next_message(api, cfg)
+                    let mut message = instance.session.next_message(api, cfg);
+                    // A message that is waiting for its files is worked on
+                    // for as long as this call may wait, one step at a time:
+                    // the listener's next call can be half a second away.
+                    let mut steps = 0;
+                    while message.is_none()
+                        && steps < MAX_STEPS_PER_CALL
+                        && instance.session.holds_a_message()
+                        && http::patience_left()
+                    {
+                        message = instance.session.next_message(api, cfg);
+                        steps += 1;
+                    }
+                    message
                 },
             ) {
                 Ok(message) => message.map(to_wit),

@@ -157,6 +157,12 @@ impl Session {
         self.poller.due(now_ms)
     }
 
+    /// A message has arrived and is waiting on something before it can be
+    /// handed over: its files, usually.
+    pub fn holds_a_message(&self) -> bool {
+        !self.inbox.is_empty()
+    }
+
     /// Hand over one message, or advance the I/O needed to make one ready.
     pub fn next_message<A: BotApi>(
         &mut self,
