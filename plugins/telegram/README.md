@@ -128,15 +128,18 @@ The first `getUpdates` uses `timeout=0` to check the connection. After a
 successful poll, a listener tick with no message to hand over can register
 the command menu. Registration yields to inbound delivery and gets up to
 three attempts per instance, spaced by at least five seconds after failure
-or longer if Telegram requests a flood wait. Subsequent polls ask Telegram
-to wait up to 30 seconds. One request serves all chats. The plugin keeps
+or longer if Telegram requests a flood wait. When every connection slot
+is occupied, registration keeps its remaining attempts. Subsequent polls ask
+Telegram to wait up to 30 seconds. One request serves all chats. The plugin keeps
 outstanding requests in the running instance. If a request would wait to
 write or receive headers, `poll-message` leaves it for the next call. This
 applies to file downloads and lookups too.
 Once headers arrive, the first read asks the host for the body bytes. The
 call may wait for those bytes until 25 ms after the call began, or until
 the request expires if that comes first. All responses in the call share
-that time. If it runs out, the next call continues reading the same body.
+that time. When it runs out, the front file still gets one inspection with
+waiting disabled. Ready file reads yield when time runs out or after 4 MiB
+plus one stream read of up to 64 KiB to check for the end of the body.
 
 On the pinned host the listener checks again after 50 to 500 ms while idle.
 A ready message still waits for that host tick. File transfers, username
@@ -152,9 +155,12 @@ group. A later message in the same chat waits for the album. Other chats
 can proceed. An early response containing only replays or no updates is
 paced by `poll_interval_ms`, capped at 700 ms while gathering. A full server wait
 counts toward this gap. If an empty idle poll has paid the gap, its successor
-starts in the same listener call. A due intake request goes out before a
-queued notice or callback answer. If the connection slots are full, intake
-stays due at the same offset. Failed polls follow their own retry schedule.
+can start in the same listener call while time remains. Approval feedback
+or command registration waiting for a connection gets a chance at the
+released slot before this immediate restart. At the start of a listener call,
+a due intake request goes out before a queued notice or callback answer.
+If the connection slots are full, intake stays due at the same offset.
+Failed polls follow their own retry schedule.
 
 When `getUpdates` fails, the plugin logs the reason once, backs off, and logs
 once more when it works again. A single failure from the last row of the
@@ -243,10 +249,12 @@ each.
 to the host, which uses them when its media pipeline is on
 (`media_pipeline.enabled`): images go to a vision model, audio is
 transcribed. Voice notes and audio are delivered only with `download_media`
-on. Only a structured Telegram `getFile` refusal with error code 400 or 403
+on. A structured Telegram `getFile` refusal with error code 400 or 403
 ends lookup immediately. A transient failure ends work on that file for the
 current call. The next attempt waits 250 ms, or the delay Telegram specifies
-for a flood limit.
+for a flood limit. A wait over ten minutes releases the message with a line
+for each file still missing. Further lookups wait up to ten minutes, even
+after the last attempt at a file.
 A file that cannot be fetched after three tries, or is over
 `max_media_mb`, does not hold the message back: the message says which file
 is missing. Video, stickers and other kinds are not delivered, as in the
@@ -280,9 +288,13 @@ the message is already gone.
 When a tool call needs approval, the plugin posts the request with three
 buttons, **Approve**, **Deny** and **Always**, and waits for a press. The
 first authorized press on that exact prompt message before the deadline decides.
-After the decision returns to the host, listener calls send the button
-acknowledgement and edit the card to say who decided. A rebuild in between
-can leave the card showing its buttons.
+After the decision returns to the host, the plugin sends the button
+acknowledgement and edits the card to say who decided. Each prompt needs
+room for both operations. If earlier feedback is still pending and there
+is too little room, the approval request fails before a new card is posted.
+The buttons can remain visible while the edit is queued, if delivery fails,
+or if the instance is rebuilt before Telegram applies the edit. Waiting
+for a connection slot preserves the feedback operation's delivery retries.
 
 Who may press:
 

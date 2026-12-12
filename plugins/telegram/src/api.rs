@@ -311,9 +311,15 @@ pub struct ReceiveCall {
     body: Value,
     answer: Option<Pending<ApiReply>>,
     retry_at: Option<u64>,
-    /// Telegram may already have acted on a request that was interrupted,
-    /// so it is given up instead of being sent again.
-    once: bool,
+    kind: ReceiveKind,
+    waiting_for_slot: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiveKind {
+    Repeatable,
+    Notice,
+    ApprovalFeedback,
 }
 
 impl ReceiveCall {
@@ -323,16 +329,28 @@ impl ReceiveCall {
             body,
             answer: None,
             retry_at: None,
-            once: false,
+            kind: ReceiveKind::Repeatable,
+            waiting_for_slot: false,
         }
     }
 
     /// A notice is sent again only when it certainly never left.
     pub fn once(method: &'static str, body: Value) -> Self {
         Self {
-            once: true,
+            kind: ReceiveKind::Notice,
             ..Self::new(method, body)
         }
+    }
+
+    pub fn feedback(method: &'static str, body: Value) -> Self {
+        Self {
+            kind: ReceiveKind::ApprovalFeedback,
+            ..Self::new(method, body)
+        }
+    }
+
+    pub fn waiting_for_slot(&self) -> bool {
+        self.waiting_for_slot
     }
 
     pub fn step(&mut self, api: &mut impl BotApi) -> Poll<Result<ApiReply, String>> {
@@ -343,7 +361,15 @@ impl ReceiveCall {
             .answer
             .get_or_insert_with(|| api.begin(self.method, &self.body));
         match inspect(request) {
-            Poll::Ready(Err(error)) if error == PREEMPTED && !self.once => {
+            Poll::Ready(Err(error))
+                if self.kind == ReceiveKind::ApprovalFeedback
+                    && error == "ConnectionLimitReached" =>
+            {
+                self.answer = None;
+                self.waiting_for_slot = true;
+                Poll::Pending
+            }
+            Poll::Ready(Err(error)) if error == PREEMPTED && self.kind != ReceiveKind::Notice => {
                 self.answer = None;
                 Poll::Pending
             }

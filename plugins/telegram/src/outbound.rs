@@ -659,16 +659,9 @@ pub enum FetchError {
     /// Trying again cannot help: too large, or Telegram no longer has it.
     Permanent(String),
     /// Worth another attempt on a later poll.
-    Transient { reason: String, retry_in_ms: u64 },
-}
-
-impl FetchError {
-    fn transient(reason: String) -> Self {
-        Self::Transient {
-            reason,
-            retry_in_ms: crate::api::RETRY_PAUSE_MS,
-        }
-    }
+    Transient(String),
+    /// Telegram's cooldown applies to subsequent getFile requests too.
+    RateLimited { reason: String, retry_in_ms: u64 },
 }
 
 /// The two requests for one inbound file. Neither holds an export while
@@ -691,6 +684,7 @@ impl Fetch {
         api: &mut impl BotApi,
         media: &MediaRef,
         max_bytes: u64,
+        lookup_due: bool,
     ) -> Poll<Result<Attachment, FetchError>> {
         if media.size.is_some_and(|size| size > max_bytes) {
             return Poll::Ready(Err(FetchError::Permanent(format!(
@@ -699,7 +693,10 @@ impl Fetch {
             ))));
         }
         if let Self::Locate(call) = self {
-            let reply = std::task::ready!(call.step(api)).map_err(FetchError::transient)?;
+            if !lookup_due {
+                return Poll::Pending;
+            }
+            let reply = std::task::ready!(call.step(api)).map_err(FetchError::Transient)?;
             let Some(path) = reply
                 .result()
                 .filter(|_| reply.ok())
@@ -707,14 +704,15 @@ impl Fetch {
                 .and_then(Value::as_str)
                 .filter(|path| !path.is_empty())
             else {
-                return Poll::Ready(Err(match reply.refusal_code() {
-                    Some(400 | 403) => FetchError::Permanent(reply.send_failure()),
-                    _ => FetchError::Transient {
+                return Poll::Ready(Err(if let Some(secs) = reply.retry_after_secs() {
+                    FetchError::RateLimited {
                         reason: reply.send_failure(),
-                        retry_in_ms: reply
-                            .retry_after_secs()
-                            .map_or(crate::api::RETRY_PAUSE_MS, |s| s.saturating_mul(1000)),
-                    },
+                        retry_in_ms: secs.saturating_mul(1000),
+                    }
+                } else if matches!(reply.refusal_code(), Some(400 | 403)) {
+                    FetchError::Permanent(reply.send_failure())
+                } else {
+                    FetchError::Transient(reply.send_failure())
                 }));
             };
             *self = Self::Download(api.download(path, max_bytes));
@@ -726,7 +724,7 @@ impl Fetch {
             if error == TOO_LARGE {
                 FetchError::Permanent(error)
             } else {
-                FetchError::transient(error)
+                FetchError::Transient(error)
             }
         })?;
         if data.len() as u64 > max_bytes {

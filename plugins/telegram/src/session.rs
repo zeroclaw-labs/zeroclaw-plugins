@@ -19,7 +19,7 @@ use crate::approval::{
 use crate::outbound::{
     notice_body, register_commands, username, Drafts, Fetch, FetchError, Target,
 };
-use crate::poll::{Health, Notice, Poller};
+use crate::poll::{Health, Notice, Poller, MAX_RATE_LIMIT_WAIT_MS};
 use crate::telegram::{
     parse_update, stranger_notice, BotIdentity, Callback, Inbound, Inbox, MediaKind, Parsed,
     Stranger, TelegramConfig, ALBUM_SETTLE_MS,
@@ -108,6 +108,7 @@ pub struct Session {
     commands: Option<Pending<ApiReply>>,
     command_attempts: u32,
     command_retry_at: Option<u64>,
+    commands_need_slot: bool,
     fetch: Option<Fetch>,
     /// Private chats whose sender was recently told they are not allowed.
     strangers: VecDeque<(i64, u64)>,
@@ -115,6 +116,7 @@ pub struct Session {
     username_retry_at_ms: u64,
     fetch_attempts: u32,
     fetch_retry_at_ms: u64,
+    get_file_after_ms: u64,
 }
 
 impl Session {
@@ -163,7 +165,8 @@ impl Session {
             || self.commands.is_some()
             || !self.inbox.is_empty()
             || self.answer.is_some()
-            || (self.command_retry_at.is_some_and(|at| at <= now_ms)
+            || ((self.command_retry_at.is_some_and(|at| at <= now_ms)
+                || (self.commands_need_slot && self.updates.is_none()))
                 && self.poller.health(now_ms) == Health::Healthy)
         {
             return true;
@@ -196,35 +199,41 @@ impl Session {
         if effect_queued && api.receive_time_left() {
             self.advance_effect(api);
         }
-        if !had_message
-            && !self.inbox.gathering()
-            && self.lookup.is_none()
-            && api.receive_time_left()
+        if self.commands.is_some()
+            || (!had_message
+                && !self.inbox.gathering()
+                && self.lookup.is_none()
+                && api.receive_time_left())
         {
             self.advance_commands(api, cfg);
         }
         message
     }
 
-    fn advance_effect(&mut self, api: &mut impl BotApi) {
+    /// Returns true when one queue entry has finished.
+    fn advance_effect(&mut self, api: &mut impl BotApi) -> bool {
         let queue = if self.approval_feedback.is_empty() {
             &mut self.effects
         } else {
             &mut self.approval_feedback
         };
-        if let Some(effect) = queue.front_mut() {
-            if effect.step(api).is_ready() {
-                queue.pop_front();
-            }
+        let finished = queue
+            .front_mut()
+            .is_some_and(|effect| effect.step(api).is_ready());
+        if finished {
+            queue.pop_front();
         }
+        finished
     }
 
     fn advance_message(&mut self, api: &mut impl BotApi, cfg: &TelegramConfig) -> Option<Inbound> {
         if self.front_is(|front| !cfg.download_media || front.media.is_empty()) {
             return self.take();
         }
-        for _ in 0..MAX_FILES_PER_CALL {
-            if !api.receive_time_left() || matches!(self.fetch_one(api, cfg), FileStep::Waiting) {
+        for index in 0..MAX_FILES_PER_CALL {
+            if (index > 0 && !api.receive_time_left())
+                || matches!(self.fetch_one(api, cfg), FileStep::Waiting)
+            {
                 break;
             }
             if self.front_is(|front| front.media.is_empty()) {
@@ -279,18 +288,16 @@ impl Session {
 
     /// Fetch one file of the message at the front of the queue.
     fn fetch_one<A: BotApi>(&mut self, api: &mut A, cfg: &TelegramConfig) -> FileStep {
-        if api.now_ms() < self.fetch_retry_at_ms {
-            return FileStep::Waiting;
-        }
+        let lookup_due = api.now_ms() >= self.fetch_retry_at_ms.max(self.get_file_after_ms);
         let front = self.inbox.front_mut().expect("queued message");
         let media = &front.media[0];
         let is_photo = media.kind == MediaKind::Photo;
         let fetch = self.fetch.get_or_insert_with(|| Fetch::new(media));
-        let Poll::Ready(answer) = fetch.step(api, media, cfg.max_media_bytes()) else {
+        let Poll::Ready(answer) = fetch.step(api, media, cfg.max_media_bytes(), lookup_due) else {
             return FileStep::Waiting;
         };
         self.fetch = None;
-        let given_up = match answer {
+        let (given_up, skip_remaining) = match answer {
             Ok(mut attachment) => {
                 if is_photo {
                     attachment.name_as_image();
@@ -301,12 +308,23 @@ impl Session {
                 self.fetch_retry_at_ms = 0;
                 return FileStep::Advanced;
             }
-            Err(FetchError::Permanent(reason)) => reason,
-            Err(FetchError::Transient {
+            Err(FetchError::Permanent(reason)) => (reason, false),
+            Err(FetchError::RateLimited {
                 reason,
                 retry_in_ms,
             }) => {
-                self.fetch_retry_at_ms = api.now_ms().saturating_add(retry_in_ms);
+                self.get_file_after_ms = api
+                    .now_ms()
+                    .saturating_add(retry_in_ms.min(MAX_RATE_LIMIT_WAIT_MS));
+                let excessive = retry_in_ms > MAX_RATE_LIMIT_WAIT_MS;
+                self.fetch_attempts += 1;
+                if !excessive && self.fetch_attempts < MAX_FETCH_ATTEMPTS {
+                    return FileStep::Waiting;
+                }
+                (reason, excessive)
+            }
+            Err(FetchError::Transient(reason)) => {
+                self.fetch_retry_at_ms = api.now_ms().saturating_add(crate::api::RETRY_PAUSE_MS);
                 if reason == PREEMPTED {
                     return FileStep::Waiting;
                 }
@@ -314,22 +332,29 @@ impl Session {
                 if self.fetch_attempts < MAX_FETCH_ATTEMPTS {
                     return FileStep::Waiting;
                 }
-                reason
+                (reason, false)
             }
         };
         // The message still goes to the host, saying what is missing.
-        let media = front.media.remove(0);
-        let _ = write!(
-            front.content,
-            "\n\n({} was not fetched: {given_up})",
-            media.file_name
-        );
+        let count = if skip_remaining { front.media.len() } else { 1 };
+        for (index, media) in front.media.drain(..count).enumerate() {
+            let reason = if index == 0 {
+                &given_up
+            } else {
+                "getFile cooldown"
+            };
+            let _ = write!(
+                front.content,
+                "\n\n({} was not fetched: {reason})",
+                media.file_name
+            );
+            self.events.push(Event::MediaSkipped {
+                file_name: media.file_name,
+                reason: reason.to_owned(),
+            });
+        }
         self.fetch_attempts = 0;
         self.fetch_retry_at_ms = 0;
-        self.events.push(Event::MediaSkipped {
-            file_name: media.file_name,
-            reason: given_up,
-        });
         FileStep::Advanced
     }
 
@@ -440,6 +465,11 @@ impl Session {
                 && self.inbox.is_empty()
                 && self.poller.due(now)
                 && api.receive_time_left()
+                && !self.commands_need_slot
+                && !self
+                    .approval_feedback
+                    .front()
+                    .is_some_and(ReceiveCall::waiting_for_slot)
             {
                 // Start just one successor. Drive its request body now and
                 // leave any immediate answer for the next listener call.
@@ -516,18 +546,19 @@ impl Session {
         if !cfg.register_commands {
             self.commands = None;
             self.command_retry_at = None;
+            self.commands_need_slot = false;
             return;
         }
         if self.commands.is_none() {
             let now = api.now_ms();
             if self.commands_done
+                || (self.commands_need_slot && self.updates.is_some())
                 || self.command_attempts >= MAX_COMMAND_ATTEMPTS
                 || self.command_retry_at.is_some_and(|at| now < at)
                 || self.poller.health(now) != Health::Healthy
             {
                 return;
             }
-            self.command_attempts += 1;
             self.command_retry_at = None;
         }
         let request = self.commands.get_or_insert_with(|| register_commands(api));
@@ -535,6 +566,12 @@ impl Session {
             return;
         };
         self.commands = None;
+        self.commands_need_slot =
+            matches!(&result, Err(error) if error == "ConnectionLimitReached");
+        if self.commands_need_slot {
+            return;
+        }
+        self.command_attempts += 1;
         let delay = match result {
             Ok(reply) if reply.ok() => {
                 self.commands_done = true;
@@ -606,16 +643,13 @@ impl Session {
         waiting.decision = Some(decision);
         // Only a later export on this store proves that the host received our
         // return. If it times out and discards us, no acceptance was shown.
-        if self.approval_feedback.len() + 2 > APPROVAL_CAPACITY {
-            return;
-        }
-        self.approval_feedback.push_back(ReceiveCall::new(
+        self.approval_feedback.push_back(ReceiveCall::feedback(
             "answerCallbackQuery",
             json!({
                 "callback_query_id": callback.id, "text": decision.label(),
             }),
         ));
-        self.approval_feedback.push_back(ReceiveCall::new(
+        self.approval_feedback.push_back(ReceiveCall::feedback(
             "editMessageText",
             json!({
                 "chat_id": waiting.chat_id, "message_id": waiting.message_id,
@@ -650,6 +684,16 @@ impl Session {
         check_chat(cfg, chat_id)?;
         let started = api.now_ms();
         let timeout_ms = cfg.approval_timeout_secs.saturating_mul(1_000);
+
+        // Only one prompt can run on this instance, so two free places here
+        // stay available for its decision.
+        while self.approval_feedback.len() + 2 > APPROVAL_CAPACITY {
+            if !self.advance_effect(api) {
+                return Err(
+                    "telegram: previous approval feedback is pending; prompt not sent".into(),
+                );
+            }
+        }
 
         let mut body = json!({
             "chat_id": target.chat,

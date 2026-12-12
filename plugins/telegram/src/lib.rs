@@ -258,6 +258,7 @@ mod component {
         use wasip2::io::streams::StreamError;
 
         use crate::api::{split_http_url, Pending};
+        use crate::body::ReadWindow;
 
         /// Per-request bounds. `wasi:http` applies the first three; writing
         /// the request and reading the answer stop at `total`, and the answer
@@ -269,6 +270,8 @@ mod component {
             pub between_bytes: Duration,
             pub total: Duration,
             pub max_body: usize,
+            /// Reading the front message's file or its getFile response.
+            pub inbound_file: bool,
         }
 
         /// A Bot API method call.
@@ -278,6 +281,7 @@ mod component {
             between_bytes: Duration::from_secs(4),
             total: Duration::from_secs(12),
             max_body: 4 * 1024 * 1024,
+            inbound_file: false,
         };
 
         /// The health probe: inside `channel doctor`'s 10 s limit.
@@ -287,6 +291,7 @@ mod component {
             between_bytes: Duration::from_secs(1),
             total: Duration::from_secs(5),
             max_body: 64 * 1024,
+            inbound_file: false,
         };
 
         /// A file in either direction.
@@ -296,6 +301,7 @@ mod component {
             between_bytes: Duration::from_secs(5),
             total: Duration::from_secs(22),
             max_body: 256 * 1024,
+            inbound_file: false,
         };
 
         impl Limits {
@@ -521,9 +527,11 @@ mod component {
                         limits.max_body,
                         deadline,
                         if foreground {
-                            Some(deadline)
+                            ReadWindow::Ordinary(Some(deadline))
+                        } else if limits.inbound_file {
+                            ReadWindow::File(CALL_DEADLINE.get())
                         } else {
-                            CALL_DEADLINE.get()
+                            ReadWindow::Ordinary(CALL_DEADLINE.get())
                         },
                         now,
                         || match stream.read(64 * 1024) {
@@ -690,6 +698,7 @@ mod component {
 
         fn begin(&mut self, method: &str, body: &Value) -> Pending<ApiReply> {
             let mut limits = http::API;
+            limits.inbound_file = method == "getFile";
             if method == "getUpdates" {
                 let wait = Duration::from_secs(body["timeout"].as_u64().unwrap_or_default());
                 limits.first_byte += wait;
@@ -732,6 +741,7 @@ mod component {
                 encode_file_path(file_path)
             );
             let mut limits = http::TRANSFER;
+            limits.inbound_file = true;
             limits.max_body = usize::try_from(max_bytes).unwrap_or(usize::MAX);
             let answer = match http::begin(
                 http::Verb::Get,
