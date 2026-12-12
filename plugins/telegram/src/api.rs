@@ -16,7 +16,7 @@ use serde_json::Value;
 
 /// What Telegram answered: the HTTP status and the JSON envelope, or `Null`
 /// when the body was not JSON.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiReply {
     pub status: u16,
     pub body: Value,

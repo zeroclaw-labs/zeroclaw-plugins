@@ -228,7 +228,8 @@ pub fn bot_id_from_token(token: &str) -> Option<i64> {
 }
 
 /// The kind of file a message carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MediaKind {
     Photo,
     Document,

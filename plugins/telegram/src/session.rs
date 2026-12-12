@@ -29,6 +29,8 @@ use crate::telegram::{
 pub const APPROVAL_POLL_MS: u64 = 50;
 /// Maximum files one listener call can finish on a single message.
 const MAX_FILES_PER_CALL: usize = 8;
+/// Total time one file may hold its message for getFile flood waits.
+const MAX_FILE_FLOOD_WAIT_MS: u64 = 10_000;
 
 enum FileStep {
     Advanced,
@@ -62,7 +64,8 @@ pub enum Event {
     CommandsNotRegistered(String),
     /// A message went to the host without one of its files.
     MediaSkipped {
-        file_name: String,
+        kind: MediaKind,
+        size: Option<u64>,
         reason: String,
     },
     /// Someone who may not decide pressed an approval button.
@@ -116,6 +119,7 @@ pub struct Session {
     username_retry_at_ms: u64,
     fetch_attempts: u32,
     fetch_retry_at_ms: u64,
+    fetch_flood_wait_ms: u64,
     get_file_after_ms: u64,
 }
 
@@ -160,21 +164,15 @@ impl Session {
     /// Check transport readiness before asking the host for config or secrets.
     /// A slow long poll costs only this check on an idle listener tick.
     pub fn needs_service(&mut self, now_ms: u64) -> bool {
-        if !self.effects.is_empty()
+        self.collect_answer()
+            || !self.effects.is_empty()
             || !self.approval_feedback.is_empty()
             || self.commands.is_some()
             || !self.inbox.is_empty()
-            || self.answer.is_some()
+            || (self.updates.is_none() && self.poller.due(now_ms))
             || ((self.command_retry_at.is_some_and(|at| at <= now_ms)
                 || (self.commands_need_slot && self.updates.is_none()))
                 && self.poller.health(now_ms) == Health::Healthy)
-        {
-            return true;
-        }
-        if self.updates.is_some() {
-            return self.collect_answer();
-        }
-        self.poller.due(now_ms)
     }
 
     /// Hand over one message, or advance the I/O needed to make one ready.
@@ -196,7 +194,7 @@ impl Session {
         };
         // Intake gets the first chance at a connection. Work enqueued by this
         // batch can start on the next turn, after the next due getUpdates.
-        if effect_queued && api.receive_time_left() {
+        if effect_queued {
             self.advance_effect(api);
         }
         if self.commands.is_some()
@@ -275,9 +273,7 @@ impl Session {
     }
 
     fn take(&mut self) -> Option<Inbound> {
-        self.fetch = None;
-        self.fetch_retry_at_ms = 0;
-        self.fetch_attempts = 0;
+        self.finish_file();
         let mut inbound = self.inbox.pop()?;
         for &id in &inbound.update_ids {
             self.poller.complete(id);
@@ -286,75 +282,101 @@ impl Session {
         Some(inbound)
     }
 
+    fn finish_file(&mut self) {
+        self.fetch = None;
+        self.fetch_retry_at_ms = 0;
+        self.fetch_attempts = 0;
+        self.fetch_flood_wait_ms = 0;
+    }
+
     /// Fetch one file of the message at the front of the queue.
     fn fetch_one<A: BotApi>(&mut self, api: &mut A, cfg: &TelegramConfig) -> FileStep {
-        let lookup_due = api.now_ms() >= self.fetch_retry_at_ms.max(self.get_file_after_ms);
+        let now = api.now_ms();
+        let lookup_due = now >= self.fetch_retry_at_ms.max(self.get_file_after_ms);
         let front = self.inbox.front_mut().expect("queued message");
         let media = &front.media[0];
         let is_photo = media.kind == MediaKind::Photo;
         let fetch = self.fetch.get_or_insert_with(|| Fetch::new(media));
-        let Poll::Ready(answer) = fetch.step(api, media, cfg.max_media_bytes(), lookup_due) else {
-            return FileStep::Waiting;
+        let answer = match fetch.step(api, media, cfg.max_media_bytes(), lookup_due) {
+            Poll::Ready(answer) => answer,
+            Poll::Pending if now < self.get_file_after_ms && self.fetch_flood_wait_ms == 0 => {
+                Err(FetchError::Permanent("getFile cooldown".into()))
+            }
+            Poll::Pending => return FileStep::Waiting,
         };
         self.fetch = None;
-        let (given_up, skip_remaining) = match answer {
+        let (reason, log_reason, retry_at) = match answer {
             Ok(mut attachment) => {
                 if is_photo {
                     attachment.name_as_image();
                 }
                 front.attachments.push(attachment);
                 front.media.remove(0);
-                self.fetch_attempts = 0;
-                self.fetch_retry_at_ms = 0;
+                self.finish_file();
                 return FileStep::Advanced;
             }
-            Err(FetchError::Permanent(reason)) => (reason, false),
-            Err(FetchError::RateLimited {
+            Err(FetchError::Permanent(reason)) => (reason, None, None),
+            Err(FetchError::Transient(reason)) => (
                 reason,
-                retry_in_ms,
-            }) => {
-                self.get_file_after_ms = api
-                    .now_ms()
-                    .saturating_add(retry_in_ms.min(MAX_RATE_LIMIT_WAIT_MS));
-                let excessive = retry_in_ms > MAX_RATE_LIMIT_WAIT_MS;
-                self.fetch_attempts += 1;
-                if !excessive && self.fetch_attempts < MAX_FETCH_ATTEMPTS {
-                    return FileStep::Waiting;
-                }
-                (reason, excessive)
-            }
-            Err(FetchError::Transient(reason)) => {
-                self.fetch_retry_at_ms = api.now_ms().saturating_add(crate::api::RETRY_PAUSE_MS);
-                if reason == PREEMPTED {
-                    return FileStep::Waiting;
-                }
-                self.fetch_attempts += 1;
-                if self.fetch_attempts < MAX_FETCH_ATTEMPTS {
-                    return FileStep::Waiting;
-                }
-                (reason, false)
+                None,
+                Some(api.now_ms().saturating_add(crate::api::RETRY_PAUSE_MS)),
+            ),
+            Err(FetchError::Lookup(reply)) => {
+                let retry_at = if let Some(secs) = reply.retry_after_secs() {
+                    let wait = secs.saturating_mul(1000);
+                    self.get_file_after_ms = api
+                        .now_ms()
+                        .saturating_add(wait.min(MAX_RATE_LIMIT_WAIT_MS));
+                    self.fetch_flood_wait_ms = self.fetch_flood_wait_ms.saturating_add(wait);
+                    (self.fetch_flood_wait_ms <= MAX_FILE_FLOOD_WAIT_MS)
+                        .then_some(self.get_file_after_ms)
+                } else if matches!(reply.refusal_code(), Some(400 | 403)) {
+                    None
+                } else {
+                    Some(api.now_ms().saturating_add(crate::api::RETRY_PAUSE_MS))
+                };
+                // Telegram's description can echo a sender's filename.
+                (
+                    reply.send_failure(),
+                    Some(format!("getFile answered {}", reply.error_code())),
+                    retry_at,
+                )
             }
         };
+        if let Some(at) = retry_at {
+            self.fetch_retry_at_ms = at;
+            if reason == PREEMPTED {
+                return FileStep::Waiting;
+            }
+            self.fetch_attempts += 1;
+            if self.fetch_attempts < MAX_FETCH_ATTEMPTS {
+                return FileStep::Waiting;
+            }
+        }
         // The message still goes to the host, saying what is missing.
-        let count = if skip_remaining { front.media.len() } else { 1 };
+        let count = if api.now_ms() < self.get_file_after_ms {
+            front.media.len()
+        } else {
+            1
+        };
         for (index, media) in front.media.drain(..count).enumerate() {
-            let reason = if index == 0 {
-                &given_up
+            let (message_reason, log_reason) = if index == 0 {
+                (reason.as_str(), log_reason.as_deref().unwrap_or(&reason))
             } else {
-                "getFile cooldown"
+                ("getFile cooldown", "getFile cooldown")
             };
             let _ = write!(
                 front.content,
-                "\n\n({} was not fetched: {reason})",
+                "\n\n({} was not fetched: {message_reason})",
                 media.file_name
             );
             self.events.push(Event::MediaSkipped {
-                file_name: media.file_name,
-                reason: reason.to_owned(),
+                kind: media.kind,
+                size: media.size,
+                reason: log_reason.to_owned(),
             });
         }
-        self.fetch_attempts = 0;
-        self.fetch_retry_at_ms = 0;
+        self.finish_file();
         FileStep::Advanced
     }
 

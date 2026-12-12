@@ -656,12 +656,12 @@ pub fn username(reply: ApiReply) -> Result<String, String> {
 /// Why a file was not fetched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchError {
-    /// Trying again cannot help: too large, or Telegram no longer has it.
+    /// Trying again cannot help with this file.
     Permanent(String),
     /// Worth another attempt on a later poll.
     Transient(String),
-    /// Telegram's cooldown applies to subsequent getFile requests too.
-    RateLimited { reason: String, retry_in_ms: u64 },
+    /// The lookup returned an answer without a usable file path.
+    Lookup(ApiReply),
 }
 
 /// The two requests for one inbound file. Neither holds an export while
@@ -704,16 +704,7 @@ impl Fetch {
                 .and_then(Value::as_str)
                 .filter(|path| !path.is_empty())
             else {
-                return Poll::Ready(Err(if let Some(secs) = reply.retry_after_secs() {
-                    FetchError::RateLimited {
-                        reason: reply.send_failure(),
-                        retry_in_ms: secs.saturating_mul(1000),
-                    }
-                } else if matches!(reply.refusal_code(), Some(400 | 403)) {
-                    FetchError::Permanent(reply.send_failure())
-                } else {
-                    FetchError::Transient(reply.send_failure())
-                }));
+                return Poll::Ready(Err(FetchError::Lookup(reply)));
             };
             *self = Self::Download(api.download(path, max_bytes));
         }

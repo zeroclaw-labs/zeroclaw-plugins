@@ -137,9 +137,9 @@ applies to file downloads and lookups too.
 Once headers arrive, the first read asks the host for the body bytes. The
 call may wait for those bytes until 25 ms after the call began, or until
 the request expires if that comes first. All responses in the call share
-that time. When it runs out, the front file still gets one inspection with
-waiting disabled. Ready file reads yield when time runs out or after 4 MiB
-plus one stream read of up to 64 KiB to check for the end of the body.
+that time. After the cutoff, the plugin still reads available bytes from
+each body without waiting. Each call reads up to 4 MiB per body, plus at
+most one stream read of up to 64 KiB to check for the end of the body.
 
 On the pinned host the listener checks again after 50 to 500 ms while idle.
 A ready message still waits for that host tick. File transfers, username
@@ -251,10 +251,12 @@ to the host, which uses them when its media pipeline is on
 transcribed. Voice notes and audio are delivered only with `download_media`
 on. A structured Telegram `getFile` refusal with error code 400 or 403
 ends lookup immediately. A transient failure ends work on that file for the
-current call. The next attempt waits 250 ms, or the delay Telegram specifies
-for a flood limit. A wait over ten minutes releases the message with a line
-for each file still missing. Further lookups wait up to ten minutes, even
-after the last attempt at a file.
+current call. The next attempt waits 250 ms, or Telegram's requested delay
+if it keeps the file's total flood wait within ten seconds. A longer wait
+releases the message immediately with a line for each missing file. The
+plugin remembers the cooldown for up to ten minutes, even after the last
+attempt. Messages reaching a file lookup during that cooldown go through
+immediately with their missing-file lines.
 A file that cannot be fetched after three tries, or is over
 `max_media_mb`, does not hold the message back: the message says which file
 is missing. Video, stickers and other kinds are not delivered, as in the

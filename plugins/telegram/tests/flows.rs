@@ -25,7 +25,7 @@ use telegram::poll::{
 };
 use telegram::session::{Event, Session, MAX_FETCH_ATTEMPTS, STRANGER_NOTICE_GAP_MS};
 use telegram::telegram::{
-    sniff_image, Attachment, BotIdentity, StreamMode, TelegramConfig, TextStyle,
+    sniff_image, Attachment, BotIdentity, MediaKind, StreamMode, TelegramConfig, TextStyle,
 };
 
 type Answer = Result<ApiReply, String>;
@@ -704,6 +704,59 @@ fn a_file_that_cannot_be_fetched_does_not_hold_up_the_message() {
         .content
         .contains("400: Bad Request: file is too big"));
     assert_eq!(api.count("getFile"), 2);
+}
+
+#[test]
+fn skipped_file_events_keep_names_and_telegram_descriptions_out_of_the_log() {
+    let cfg = TelegramConfig {
+        download_media: true,
+        max_media_mb: 1,
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let name = "mailto:receipts@example.org";
+    let mut doc = text_update(1, 5, 1, "");
+    doc["message"]["document"] = json!({"file_id":"d","file_name":name,"file_size":2_000_000});
+    let audio = |id, name: &str| {
+        let mut track = text_update(id, 5, id, "");
+        track["message"]["audio"] = json!({"file_id":format!("a{id}"),"file_name":name});
+        track["message"]["media_group_id"] = json!("tracks");
+        track
+    };
+    let mut api = Script::default();
+    api.updates(json!([doc, audio(2, "private.mp3"), audio(3, "other.mp3")]));
+    let mut refusal = flood(90).unwrap();
+    refusal.body["description"] = json!("private.mp3 is unavailable");
+    api.answer("getFile", Ok(refusal));
+    let mut session = session();
+    let doc = session.next_message(&mut api, &cfg).unwrap();
+    assert!(doc.content.contains(&format!("({name} was not fetched:")));
+    api.now = 700;
+    let album = session.next_message(&mut api, &cfg).unwrap();
+    assert!(album.content.contains("(private.mp3 was not fetched: 429"));
+    assert!(album
+        .content
+        .contains("(other.mp3 was not fetched: getFile cooldown)"));
+    assert_eq!(
+        session.events,
+        [
+            Event::MediaSkipped {
+                kind: MediaKind::Document,
+                size: Some(2_000_000),
+                reason: "larger than the 1 MB limit".into()
+            },
+            Event::MediaSkipped {
+                kind: MediaKind::Audio,
+                size: None,
+                reason: "getFile answered 429".into()
+            },
+            Event::MediaSkipped {
+                kind: MediaKind::Audio,
+                size: None,
+                reason: "getFile cooldown".into()
+            },
+        ]
+    );
 }
 
 // ── sending ──────────────────────────────────────────────────────────────────
@@ -2744,10 +2797,10 @@ fn file_retry_waits_for_telegram_then_finishes_the_remaining_album() {
     assert!(session.next_message(&mut api, &cfg).is_none());
     assert_eq!(api.count("getFile"), 1);
     api.now += RETRY_PAUSE_MS;
-    api.answer("getFile", flood(7));
+    api.answer("getFile", flood(10));
     assert!(session.next_message(&mut api, &cfg).is_none());
     assert_eq!(api.count("getFile"), 2);
-    api.now += 6999;
+    api.now += 9999;
     assert!(session.next_message(&mut api, &cfg).is_none());
     assert_eq!(api.count("getFile"), 2);
     api.now += 1;
@@ -2757,7 +2810,7 @@ fn file_retry_waits_for_telegram_then_finishes_the_remaining_album() {
 }
 
 #[test]
-fn excessive_file_flood_wait_releases_the_album_and_bounds_the_next_lookup() {
+fn excessive_file_flood_wait_releases_the_album_and_skips_lookups_until_the_cap() {
     let cfg = TelegramConfig {
         download_media: true,
         register_commands: false,
@@ -2769,6 +2822,8 @@ fn excessive_file_flood_wait_releases_the_album_and_bounds_the_next_lookup() {
     }
     files.push(text_update(4, 5, 4, "after album"));
     files.push(photo_update(5, 10));
+    files.push(photo_update(6, 10));
+    files.push(photo_update(7, 10));
     let mut api = Script::default();
     api.updates(json!(files));
     api.answer("getFile", ok(json!({"file_path":"kept.jpg"})));
@@ -2786,8 +2841,17 @@ fn excessive_file_flood_wait_releases_the_album_and_bounds_the_next_lookup() {
         session.next_message(&mut api, &cfg).unwrap().content,
         "after album"
     );
-    api.now += telegram::poll::MAX_RATE_LIMIT_WAIT_MS - 1;
-    assert!(session.next_message(&mut api, &cfg).is_none());
+    for (id, at) in [
+        (5, 700),
+        (6, 700 + telegram::poll::MAX_RATE_LIMIT_WAIT_MS - 1),
+    ] {
+        api.now = at;
+        let skipped = session.next_message(&mut api, &cfg).unwrap();
+        assert!(skipped.content.contains(&format!(
+            "photo_5_{id}.jpg was not fetched: getFile cooldown"
+        )));
+        assert!(skipped.attachments.is_empty());
+    }
     assert_eq!(api.count("getFile"), 2);
     api.now += 1;
     assert_eq!(
@@ -2808,7 +2872,11 @@ fn the_third_file_flood_wait_survives_message_handoff() {
         ..TelegramConfig::default()
     };
     let mut api = Script::default();
-    api.updates(json!([photo_update(1, 10), photo_update(2, 10)]));
+    api.updates(json!([
+        photo_update(1, 10),
+        photo_update(2, 10),
+        photo_update(3, 10)
+    ]));
     for _ in 0..3 {
         api.answer("getFile", flood(1));
     }
@@ -2822,7 +2890,10 @@ fn the_third_file_flood_wait_survives_message_handoff() {
         .content
         .contains("photo_5_1.jpg was not fetched: 429"));
     api.now += 999;
-    assert!(session.next_message(&mut api, &cfg).is_none());
+    let second = session.next_message(&mut api, &cfg).unwrap();
+    assert!(second
+        .content
+        .contains("photo_5_2.jpg was not fetched: getFile cooldown"));
     assert_eq!(api.count("getFile"), 3);
     api.now += 1;
     assert_eq!(
@@ -2834,6 +2905,54 @@ fn the_third_file_flood_wait_survives_message_handoff() {
         1
     );
     assert_eq!(api.count("getFile"), 4);
+}
+
+#[test]
+fn flood_waits_over_ten_seconds_on_one_file_release_the_next_chat() {
+    let cfg = TelegramConfig {
+        download_media: true,
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    for (first, last) in [(None, 11), (None, 90), (Some(6), 5)] {
+        let mut api = Script::default();
+        api.updates(json!([
+            photo_update(1, 10),
+            photo_update(2, 10),
+            text_update(3, 7, 3, "hello")
+        ]));
+        let mut session = session();
+        if let Some(wait) = first {
+            api.answer("getFile", flood(wait));
+            assert!(session.next_message(&mut api, &cfg).is_none());
+            api.now += wait * 1000;
+        }
+        api.answer("getFile", flood(last));
+        let skipped = session.next_message(&mut api, &cfg).unwrap();
+        assert!(skipped
+            .content
+            .contains("photo_5_1.jpg was not fetched: 429"));
+        let next = session.next_message(&mut api, &cfg).unwrap();
+        assert!(next
+            .content
+            .contains("photo_5_2.jpg was not fetched: getFile cooldown"));
+        assert_eq!(
+            session.next_message(&mut api, &cfg).unwrap().content,
+            "hello"
+        );
+        assert_eq!(api.count("getFile"), if first.is_some() { 2 } else { 1 });
+        assert_eq!(api.slept_ms, 0);
+        api.now += last * 1000;
+        api.updates(json!([photo_update(4, 10)]));
+        assert_eq!(
+            session
+                .next_message(&mut api, &cfg)
+                .unwrap()
+                .attachments
+                .len(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -2948,6 +3067,7 @@ fn one_file_with_pending_headers_takes_two_more_listener_calls() {
     api.delay("getFile", 1);
     api.delay("download", 1);
     assert!(session.next_message(&mut api, &cfg).is_none());
+    api.receive_until_ms = Some(25);
     api.now = 500;
     assert!(session.next_message(&mut api, &cfg).is_none());
     api.now = 1000;
@@ -3190,6 +3310,64 @@ fn decide_prompt(session: &mut Session, api: &mut Script, cfg: &TelegramConfig, 
         session.request_approval(api, cfg, "5", &shell_request(), &id.to_string()),
         Ok(Decision::Approve)
     );
+}
+
+#[test]
+fn a_spent_call_collects_updates_notices_and_approval_feedback() {
+    let cfg = TelegramConfig {
+        allowed_users: vec!["5".into()],
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut session = session();
+    let mut api = OneSlot::default();
+    api.script
+        .borrow_mut()
+        .updates(json!([press(1, "approval:id:approve", 5, 5)]));
+    assert_eq!(
+        session.request_approval(&mut api, &cfg, "5", &shell_request(), "id"),
+        Ok(Decision::Approve)
+    );
+    {
+        let mut script = api.script.borrow_mut();
+        script.receive_until_ms = Some(25);
+        script.updates(json!([
+            text_update(2, 5, 2, "hello"),
+            text_update(3, 7, 3, "stranger")
+        ]));
+        script.delay("getUpdates", 500);
+        script.delay("answerCallbackQuery", 500);
+        script.delay("sendMessage", 10);
+    }
+    api.at(50);
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert_eq!(api.refusals.borrow().as_slice(), ["answerCallbackQuery"]);
+    api.at(550);
+    assert!(session.needs_service(api.now_ms()));
+    assert_eq!(
+        Rc::strong_count(&api.slot),
+        1,
+        "collected getUpdates before config"
+    );
+    assert_eq!(
+        session.next_message(&mut api, &cfg).unwrap().content,
+        "hello"
+    );
+    api.at(1050);
+    for _ in 0..3 {
+        assert!(session.next_message(&mut api, &cfg).is_none());
+    }
+    assert_eq!(Rc::strong_count(&api.slot), 2, "notice awaiting its answer");
+    api.at(1060);
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert!(!session.needs_service(api.now_ms()));
+    let script = api.script.borrow();
+    assert_eq!(
+        script.bodies("answerCallbackQuery")[0]["callback_query_id"],
+        "cb1"
+    );
+    assert_eq!(script.bodies("editMessageText")[0]["message_id"], 900);
+    assert_eq!(script.bodies("sendMessage")[1]["chat_id"], "7");
 }
 
 #[test]
