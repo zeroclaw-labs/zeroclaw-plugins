@@ -8,34 +8,51 @@ on demand. This is what `zeroclaw plugin search` and
 ```bash
 zeroclaw plugin search redact
 zeroclaw plugin install redact-text
-zeroclaw plugin install redact-text@0.1.0    # pin a version
+zeroclaw plugin install redact-text@0.4.1    # pin a version
 ```
 
 ## What's in this repo
 
 ```
-plugins/<name>/        # published plugins — one wit-bindgen component per directory
+plugins/<name>/        # one component per directory, including source-only plugins
   Cargo.toml           # cdylib + rlib, wit-bindgen, standalone [workspace]
   src/lib.rs           # thin #[cfg(target_family = "wasm")] component shim
   src/<core>.rs        # pure logic, no wasm deps — host-testable
   tests/               # host-run tests over the pure core (`cargo test`)
   manifest.toml        # name, version, wasm_path, capabilities, permissions
   README.md
-wit/v0/                # vendored ZeroClaw plugin WIT contract (the ABI plugins build against)
+wit/v0/                # vendored ZeroClaw plugin WIT contract, as ZeroClaw v0.8.6 ships it (pinned by wit/UPSTREAM_REF)
+wit/next/              # an earlier pre-release snapshot, kept for source-only plugins (pinned by wit/NEXT_REF)
+wit/unstable/          # the pre-v0.8.6 draft tree; plugins built against it do not install on v0.8.6
 registry.json          # GENERATED index — published by CI, do not hand-edit
+registry-retirements.json  # reviewed list of versions withdrawn from the index
 tools/build-registry.py
 .github/workflows/publish.yml
 ```
 
-Plugins are **WebAssembly components** built for `wasm32-wasip2` against the WIT
-world `tool-plugin` (`wit/v0/`). They run sandboxed and deny-by-default: the
-host grants only the capabilities a plugin's `manifest.toml` declares.
+Published plugins are **WebAssembly components** built for `wasm32-wasip2`.
+Tool packages implement the `tool-plugin` WIT world and channel packages
+implement `channel-plugin`. The host enforces the permissions granted to each instance.
 
 `wit/v0/` is vendored **unmodified** from
 [zeroclaw `wit/v0`](https://github.com/zeroclaw-labs/zeroclaw/tree/master/wit/v0)
-— it is the contract the host actually implements. Plugins requiring host
-capabilities beyond it (e.g. HTTP egress) are blocked on the upstream host
-capability interface ([zeroclaw#8135](https://github.com/zeroclaw-labs/zeroclaw/issues/8135)).
+— it is the contract the host actually implements. Network access is
+deny-by-default: a plugin reaches only the hosts an operator grants its
+instance, for example with `--egress declared` when binding it.
+
+`wit/v0/` matches the contract shipped by ZeroClaw v0.8.6 and v0.9.0, including typed config through
+`config.get`, schema-designated secrets through `secrets.get`, the host
+`websocket` resource, sockets and durable `state`. Channel packages built
+against an earlier `wit/v0` or `wit/unstable/`, and redact-text before 0.3.0,
+do not install on v0.8.6. Their published versions are withdrawn through
+[`registry-retirements.json`](./registry-retirements.json), and each such
+channel package returns to the registry at a new version once it is ported.
+
+`wit/next/` is an earlier pre-release snapshot of the same contract, pinned by
+`wit/NEXT_REF`. It remains only for source plugins that have not moved to
+`wit/v0/` yet, and CI still withholds it from plugins headed for the registry
+(see [Host-gated source plugins](#host-gated-source-plugins)). CI checks
+`wit/v0/` and `wit/next/` byte for byte against their pins.
 
 ## How install works
 
@@ -55,12 +72,12 @@ capability interface ([zeroclaw#8135](https://github.com/zeroclaw-labs/zeroclaw/
   "plugins": [
     {
       "name": "redact-text",
-      "version": "0.1.0",
+      "version": "0.4.1",
       "description": "Redact secrets and PII from text: emails, bearer/API tokens, and configured patterns",
       "author": "ZeroClaw Labs",
       "capabilities": ["tool"],
-      "url": "https://github.com/zeroclaw-labs/zeroclaw-plugins/releases/download/plugins/redact-text-0.1.0.zip",
-      "sha256": "<hex digest of the zip>"
+      "url": "https://github.com/zeroclaw-labs/zeroclaw-plugins/releases/download/plugins/redact-text-0.4.1.zip",
+      "sha256": "1302aff40ec8c71d6ec182454cbc375815ad52ba3b185dc9ca166a524f38353e"
     }
   ]
 }
@@ -71,15 +88,23 @@ directly from their `manifest.toml`. The registry never carries a second,
 hand-maintained channel mapping.
 
 `registry.json` is **generated** — the [publish workflow](./.github/workflows/publish.yml)
-builds every `plugins/*`, packages the zips, uploads them to the `plugins`
-release, and commits a refreshed index. The checked-in copy is a seed; the
-`sha256`/`url` become live once the publish workflow uploads the release assets.
+uploads validated archives for new registry-enabled versions to the `plugins`
+release and commits the refreshed index. The checked-in index is the catalog
+used by `zeroclaw plugin search` and named installs.
 
 Published `<name>@<version>` identities are immutable. The workflow verifies an
 existing asset's digest and reuses its registry entry, but never uploads over
 it. Any source, manifest, compiler, or WIT change that changes the package bytes
 requires a new manifest version; new versions are appended so pinned installs
 continue resolving to their original artifact.
+
+A version that no supported host can run can be withdrawn from the index by
+listing it, with its archive digest and a reason, in
+[`registry-retirements.json`](./registry-retirements.json). The next
+publication drops it from `registry.json`; its release asset stays, and the
+version can never be published again: validation keeps the ledger
+append-only. See
+[Retiring a published version](./docs/ci.md#retiring-a-published-version).
 
 ## Add a plugin
 
@@ -105,7 +130,10 @@ and its layout is the required format:
 4. **Manifest.** `manifest.toml` with `name` (kebab-case, says what it does),
    `version`, `wasm_path`, `capabilities`, and only permissions the host
    actually supports (`http_client`, `file_read`, `file_write`, `config_read`,
-   `memory_read`, `memory_write`, `socket_client`, `websocket_client`).
+   `memory_read`, `memory_write`, `socket_client`, `websocket_client`,
+   `state_read`, `state_write`). Packages that request `config_read` must
+   declare their settings in a `[config_schema]` table. Declaring that table
+   requires the same permission.
 5. Build it:
    ```bash
    rustup target add wasm32-wasip2
@@ -114,7 +142,7 @@ and its layout is the required format:
 6. Run the repository validation:
    ```bash
    python3 -m unittest discover -s tools/tests -p 'test_*.py'
-   python3 tools/build-registry.py \
+   python3 tools/build-registry.py --retirements registry-retirements.json \
      --source-plugins plugins --check-metadata registry.json
    ```
 7. Open a PR. PR validation host-tests and builds every component against the
@@ -132,9 +160,13 @@ set `registry = false` in `manifest.toml`:
 registry = false
 ```
 
-The publish workflow skips those plugins entirely: no build, no zip, and no
-`registry.json` entry. Remove the guard only when stock hosts can run the
+CI still tests and builds source-only plugins. Publication skips their release
+archives and registry entries. Remove the guard only when stock hosts can run the
 plugin and the protocol parity tests are in place.
+
+A plugin that needs an interface from `wit/next/` must set
+`registry = false`. CI builds registry-enabled plugins with `wit/v0/` and
+withholds the pre-release interface tree.
 
 ## Run your own registry
 
@@ -142,3 +174,14 @@ plugin and the protocol parity tests are in place.
 zeroclaw plugin install <name> --registry https://my-host/registry.json
 export ZEROCLAW_PLUGIN_REGISTRY_URL=https://my-host/registry.json
 ```
+
+## Contributing
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md), including how contributions are
+licensed under the ZeroClaw Contributor License Agreement.
+
+## License
+
+Dual-licensed under [MIT](./LICENSE-MIT) OR [Apache 2.0](./LICENSE-APACHE), at
+your option, except [`plugins/redact-text`](./plugins/redact-text), which is
+Apache 2.0 only. See [NOTICE](./NOTICE) for attribution.

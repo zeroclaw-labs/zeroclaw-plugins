@@ -13,12 +13,14 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from registry_contract import PLUGIN_NAME_RE
+from registry_contract import PLUGIN_NAME_RE, current_wit_release_inputs
 
 DEFAULT_SHARD_SIZE = 8
 DEFAULT_MAX_SHARDS = 4
 FULL_SWEEP_PREFIXES = (".github/", "tools/", "wit/")
-FULL_SWEEP_FILES = {"registry.json"}
+# The retirement ledger changes what packaging may drop, so a ledger change
+# always runs the packaging dry run.
+FULL_SWEEP_FILES = {"registry.json", "registry-retirements.json"}
 DOC_ONLY_PREFIXES = ("docs/",)
 DOC_ONLY_FILES = {"README.md"}
 
@@ -290,7 +292,8 @@ def make_plan(
         PurePosixPath(path).as_posix().removeprefix("./").startswith("wit/v0/")
         for path in paths
     )
-    release = set(available) if release_all else strict
+    release = set(available) if release_all else set(strict)
+    release |= current_wit_release_inputs(paths) & set(available)
 
     shards = shard_plugins(selected, shard_size=shard_size, max_shards=max_shards)
     matrix = {
@@ -323,16 +326,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, default=Path.cwd())
     parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", "workflow_dispatch"))
-    parser.add_argument(
-        "--base",
-        default=os.environ.get("GITHUB_EVENT_BEFORE") or "origin/main",
-    )
+    parser.add_argument("--base")
     parser.add_argument("--shard-size", type=int, default=DEFAULT_SHARD_SIZE)
     parser.add_argument("--max-shards", type=int, default=DEFAULT_MAX_SHARDS)
     parser.add_argument("--matrix-json")
     parser.add_argument("--verify-staged", type=Path)
     parser.add_argument("--output", type=Path, default=None)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.base is None:
+        if args.event == "pull_request":
+            # On synchronize, event.before is the previous contributor head.
+            target = os.environ.get("GITHUB_BASE_REF") or "main"
+            args.base = os.environ.get("GITHUB_PR_BASE_SHA") or f"origin/{target}"
+        else:
+            args.base = os.environ.get("GITHUB_EVENT_BEFORE") or "origin/main"
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -170,13 +170,8 @@ pub fn parse_post(post: &Value, self_user_id: &str, thread_replies: bool) -> Opt
         channel_id.to_string()
     };
 
-    // The native channel reports `timestamp` in seconds (`create_at / 1000`);
-    // mirror that so this plugin and the built-in channel are interchangeable.
-    let timestamp = if create_at > 0 {
-        (create_at / 1000) as u64
-    } else {
-        0
-    };
+    // Mattermost's create_at and the channel WIT timestamp are both epoch milliseconds.
+    let timestamp = u64::try_from(create_at).unwrap_or(0);
 
     Some(Inbound {
         id: format!("mattermost_{id}"),
@@ -232,4 +227,16 @@ pub fn posts_url(base_url: &str) -> String {
 /// `GET /api/v4/users/me` — the bot-identity endpoint.
 pub fn me_url(base_url: &str) -> String {
     format!("{}/api/v4/users/me", base_url.trim_end_matches('/'))
+}
+
+/// The path of a request URL, without scheme, host, query or fragment. Error
+/// messages reach host logs, so they name the request this way rather than by
+/// the operator's server address or query parameters.
+pub fn url_path(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let tail = &rest[rest.find(['/', '?', '#']).unwrap_or(rest.len())..];
+    if !tail.starts_with('/') {
+        return "/";
+    }
+    tail.split(['?', '#']).next().unwrap_or("/")
 }
