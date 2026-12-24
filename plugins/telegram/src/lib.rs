@@ -196,13 +196,6 @@ mod component {
                     "telegram: getUpdates works again",
                     json!({ "after": after.as_str() }),
                 ),
-                Event::UsernameUnknown(detail) => log(
-                    LogLevel::Warn,
-                    PluginAction::Query,
-                    Some(PluginOutcome::Failure),
-                    "telegram: could not learn the bot's username; group messages are dropped while mention_only is on",
-                    json!({ "detail": detail, "hint": "set bot_username in this instance's config" }),
-                ),
                 Event::CommandsNotRegistered(detail) => log(
                     LogLevel::Warn,
                     PluginAction::Register,

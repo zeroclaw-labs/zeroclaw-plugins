@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use telegram::telegram::{
     bot_id_from_token, contains_bot_mention, is_user_allowed, parse_message_id, parse_update,
     split_recipient, BotIdentity, Inbox, Message, Parsed, SenderIdentity, Stranger, StreamMode,
-    TelegramConfig, TextStyle,
+    TelegramConfig, TextStyle, UpdatePage,
 };
 
 fn bot() -> BotIdentity {
@@ -237,6 +237,7 @@ fn allowed_users_gates_by_username_or_id() {
 fn mention_only_admits_a_mention_or_a_reply_to_the_bot_in_groups() {
     let cfg = TelegramConfig {
         mention_only: true,
+        bot_username: Some("zc_bot".into()),
         ..TelegramConfig::default()
     };
     let unaddressed = group_message(json!({ "text": "talking among ourselves" }));
@@ -273,16 +274,6 @@ fn mention_only_admits_a_mention_or_a_reply_to_the_bot_in_groups() {
         parse_update(&private_text("hello", 5, 1, None), &cfg, &bot()),
         Parsed::Message(_)
     ));
-
-    // Without the bot's username the gate cannot be decided.
-    let unknown = BotIdentity {
-        id: Some(999),
-        username: None,
-    };
-    assert_eq!(
-        parse_update(&mention, &cfg, &unknown),
-        Parsed::NeedsUsername
-    );
 }
 
 #[test]
@@ -340,10 +331,10 @@ fn an_album_becomes_one_message_after_it_settles() {
     assert!(inbox.is_empty());
     assert!(inbox.gathering());
 
-    assert!(inbox.settle(1_100, None).is_empty()); // the poll that brought the members
-    assert!(inbox.settle(1_400, None).is_empty()); // a later poll, but too soon
+    assert!(inbox.settle(1_100, UpdatePage::Partial).is_empty()); // the poll that brought the members
+    assert!(inbox.settle(1_400, UpdatePage::Partial).is_empty()); // a later poll, but too soon
     assert!(inbox.is_empty());
-    assert!(inbox.settle(1_800, None).is_empty());
+    assert!(inbox.settle(1_800, UpdatePage::Partial).is_empty());
     assert!(!inbox.gathering());
     let album = inbox.pop().expect("the album is ready");
     assert_eq!(album.id, "telegram_-1001_10");
@@ -401,6 +392,24 @@ fn config_has_the_built_in_channels_defaults_and_bounded_numbers() {
 }
 
 #[test]
+fn mention_only_requires_a_configured_username() {
+    for config in [
+        r#"{"mention_only":true}"#,
+        r#"{"mention_only":true,"bot_username":""}"#,
+        r#"{"mention_only":true,"bot_username":"   "}"#,
+    ] {
+        assert_eq!(
+            TelegramConfig::from_public_json(config).unwrap_err(),
+            "telegram: mention_only needs bot_username (the bot's username, without @)"
+        );
+    }
+    let cfg = TelegramConfig::from_public_json(r#"{"mention_only":true,"bot_username":"zc_bot"}"#)
+        .expect("configured username");
+    assert!(cfg.mention_only);
+    assert_eq!(cfg.bot_username.as_deref(), Some("zc_bot"));
+}
+
+#[test]
 fn the_config_type_has_no_place_for_the_token() {
     // The host never puts a secret in the public object; if one arrived it
     // would have nowhere to go.
@@ -426,4 +435,23 @@ fn recipients_and_message_ids_split_the_way_they_were_built() {
     assert_eq!(parse_message_id("88"), Some(88));
     assert_eq!(parse_message_id("telegram_555"), None);
     assert_eq!(parse_message_id("discord_1_2"), None);
+}
+
+#[test]
+fn a_command_suffix_mentions_its_bot() {
+    for command in ["/new@my_bot", "/stop@MY_BOT now", "hi /clear@my_bot"] {
+        assert!(contains_bot_mention(command, "my_bot"));
+    }
+    for other in ["/new@my_bot2", "mail@my_bot", "a/new@my_bot", "/a-b@my_bot"] {
+        assert!(!contains_bot_mention(other, "my_bot"));
+    }
+    let longest = "A0_b".repeat(8);
+    assert!(contains_bot_mention(
+        &format!("/{longest}@my_bot"),
+        "my_bot"
+    ));
+    assert!(!contains_bot_mention(
+        &format!("/{longest}x@my_bot"),
+        "my_bot"
+    ));
 }

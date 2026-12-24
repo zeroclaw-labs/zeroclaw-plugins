@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::api::ApiReply;
 
-/// Updates asked for per request.
+/// Maximum updates asked for per request.
 pub const POLL_LIMIT: u32 = 100;
 /// Backoff after a failed request: doubles from the floor to the ceiling and
 /// resets on the first success. The ceiling is the built-in channel's fixed
@@ -24,6 +24,7 @@ pub const BACKOFF_CEILING_MS: u64 = 5_000;
 /// ceiling for as long as Telegram keeps refusing it.
 pub const PARK_FIRST_PROBE_MS: u64 = 60_000;
 pub const PARK_MAX_PROBE_MS: u64 = 1_800_000;
+const TOKEN_CHECK_INTERVAL_MS: u64 = 5_000;
 /// Another consumer holds the bot's update stream. Telegram frees it some
 /// seconds after that consumer's last request.
 pub const CONFLICT_RETRY_MS: u64 = 35_000;
@@ -119,6 +120,12 @@ pub enum Health {
 pub struct Poller {
     /// One past the last delivered or deliberately skipped prefix.
     offset: i64,
+    /// Offset on the wire, before any handovers during the request.
+    requested_offset: i64,
+    /// Page size for the next request, held fixed until its answer is recorded.
+    limit: u32,
+    /// When to reread the credential during a polling outage.
+    token_check_at_ms: u64,
     /// Observed update IDs in Telegram order. A completed later ID waits for older work.
     pending: BTreeMap<i64, bool>,
     /// Nothing is requested before this time.
@@ -139,6 +146,9 @@ impl Default for Poller {
     fn default() -> Self {
         Self {
             offset: 0,
+            requested_offset: 0,
+            limit: POLL_LIMIT,
+            token_check_at_ms: 0,
             pending: BTreeMap::new(),
             next_at_ms: 0,
             backoff_ms: BACKOFF_FLOOR_MS,
@@ -227,10 +237,23 @@ impl Poller {
         }
     }
 
-    pub fn request(&self, timeout_secs: u64) -> Value {
+    pub fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    pub fn token_check_due(&mut self, now_ms: u64) -> bool {
+        if self.trouble.is_none() || now_ms < self.token_check_at_ms {
+            return false;
+        }
+        self.token_check_at_ms = now_ms.saturating_add(TOKEN_CHECK_INTERVAL_MS);
+        true
+    }
+
+    pub fn request(&mut self, timeout_secs: u64) -> Value {
+        self.requested_offset = self.offset;
         json!({
             "offset": self.offset,
-            "limit": POLL_LIMIT,
+            "limit": self.limit,
             "timeout": timeout_secs,
             "allowed_updates": ["message", "callback_query"],
         })
@@ -252,6 +275,14 @@ impl Poller {
                 let mut updates =
                     crate::telegram::extract_updates(reply.result().unwrap_or(&Value::Null));
                 updates.sort_by_key(|(id, _)| *id);
+                if let Some(&(lowest, _)) = updates
+                    .first()
+                    .filter(|(id, _)| *id < self.requested_offset)
+                {
+                    self.offset = lowest;
+                    self.pending.clear();
+                }
+                self.limit = (self.limit * 2).min(POLL_LIMIT);
                 updates.retain(|(id, _)| {
                     if *id < self.offset || self.page_full() || self.pending.contains_key(id) {
                         return false;
@@ -288,6 +319,10 @@ impl Poller {
             }
             Err(error) => (Trouble::Unreachable, 0, error.clone(), None),
         };
+        if trouble == Trouble::Unreachable {
+            self.limit = (self.limit / 4).max(1);
+        }
+        self.token_check_at_ms = now_ms.saturating_add(TOKEN_CHECK_INTERVAL_MS);
         let delay_ms = match trouble {
             Trouble::Unauthorized => {
                 let delay = self.park_delay_ms;

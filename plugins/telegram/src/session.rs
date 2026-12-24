@@ -16,13 +16,12 @@ use crate::approval::{
     check_chat, keyboard, may_decide, parse_callback_data, resolved_text, timed_out_text, Decision,
     Request, ALREADY_RESOLVED, NOT_ACCEPTED, UNKNOWN_ACTION,
 };
-use crate::outbound::{
-    notice_body, register_commands, username, Drafts, Fetch, FetchError, Target,
-};
-use crate::poll::{Health, Notice, Poller, MAX_RATE_LIMIT_WAIT_MS};
+use crate::format::fits_message;
+use crate::outbound::{notice_body, register_commands, Drafts, Fetch, FetchError, Target};
+use crate::poll::{Health, Notice, Poller, MAX_RATE_LIMIT_WAIT_MS, POLL_LIMIT};
 use crate::telegram::{
     parse_update, stranger_notice, BotIdentity, Callback, Inbound, Inbox, MediaKind, Parsed,
-    Stranger, TelegramConfig, ALBUM_SETTLE_MS,
+    Stranger, TelegramConfig, TextStyle, UpdatePage, ALBUM_SETTLE_MS,
 };
 
 /// How often the approval export checks its outstanding HTTP operation.
@@ -31,6 +30,8 @@ pub const APPROVAL_POLL_MS: u64 = 50;
 const MAX_FILES_PER_CALL: usize = 8;
 /// Total time one file may hold its message for getFile flood waits.
 const MAX_FILE_FLOOD_WAIT_MS: u64 = 10_000;
+/// Total time for all file lookups, retries and downloads of the front message.
+pub const MESSAGE_FILES_BUDGET_MS: u64 = 50_000;
 
 enum FileStep {
     Advanced,
@@ -49,18 +50,18 @@ pub const MAX_STRANGERS: usize = 8;
 pub const MAX_EFFECTS: usize = 16;
 const APPROVAL_CAPACITY: usize = 4;
 const OTHER_CAPACITY: usize = MAX_EFFECTS - APPROVAL_CAPACITY;
-/// How long to wait before asking Telegram for the bot's username again.
-const USERNAME_RETRY_MS: u64 = 60_000;
+const FEEDBACK_WAIT_MS: u64 = 5_000;
 const COMMAND_RETRY_MS: u64 = 5_000;
 const MAX_COMMAND_ATTEMPTS: u32 = 3;
+
+fn receive_slot_unavailable(error: &str) -> bool {
+    matches!(error, PREEMPTED | "ConnectionLimitReached")
+}
 
 /// Something worth a log record. The shim writes them; the core stays pure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Poll(Notice),
-    /// `mention_only` is on and Telegram did not say who the bot is, so group
-    /// messages are dropped until it does.
-    UsernameUnknown(String),
     CommandsNotRegistered(String),
     /// A message went to the host without one of its files.
     MediaSkipped {
@@ -102,8 +103,6 @@ pub struct Session {
     server_wait_ms: u64,
     /// The open request is the zero-wait probe that starts or resumes polling.
     probing: bool,
-    /// Identity lookup for a received batch that includes a gated group.
-    lookup: Option<ReceiveCall>,
     /// Private notices and answers to stale button presses.
     effects: VecDeque<ReceiveCall>,
     /// The callback answer and card edit for each decision returned to the host.
@@ -116,7 +115,7 @@ pub struct Session {
     /// Private chats whose sender was recently told they are not allowed.
     strangers: VecDeque<(i64, u64)>,
     commands_done: bool,
-    username_retry_at_ms: u64,
+    files_deadline_ms: Option<u64>,
     fetch_attempts: u32,
     fetch_retry_at_ms: u64,
     fetch_flood_wait_ms: u64,
@@ -155,7 +154,6 @@ impl Session {
     pub fn refresh_token(&mut self) {
         self.updates = None;
         self.answer = None;
-        self.lookup = None;
         self.fetch = None;
         self.poll_started_ms = None;
         self.poller.retry_with_new_token();
@@ -173,6 +171,7 @@ impl Session {
             || ((self.command_retry_at.is_some_and(|at| at <= now_ms)
                 || (self.commands_need_slot && self.updates.is_none()))
                 && self.poller.health(now_ms) == Health::Healthy)
+            || self.poller.token_check_due(now_ms)
     }
 
     /// Hand over one message, or advance the I/O needed to make one ready.
@@ -198,18 +197,15 @@ impl Session {
             self.advance_effect(api);
         }
         if self.commands.is_some()
-            || (!had_message
-                && !self.inbox.gathering()
-                && self.lookup.is_none()
-                && api.receive_time_left())
+            || (!had_message && !self.inbox.gathering() && api.receive_time_left())
         {
             self.advance_commands(api, cfg);
         }
         message
     }
 
-    /// Returns true when one queue entry has finished.
-    fn advance_effect(&mut self, api: &mut impl BotApi) -> bool {
+    /// Advance the outstanding operation at the front of the feedback or notice queue.
+    fn advance_effect(&mut self, api: &mut impl BotApi) {
         let queue = if self.approval_feedback.is_empty() {
             &mut self.effects
         } else {
@@ -221,22 +217,52 @@ impl Session {
         if finished {
             queue.pop_front();
         }
-        finished
     }
 
     fn advance_message(&mut self, api: &mut impl BotApi, cfg: &TelegramConfig) -> Option<Inbound> {
+        while !cfg.admits_sender(&self.inbox.front_mut()?.sender_identities) {
+            self.take()?;
+        }
         if self.front_is(|front| !cfg.download_media || front.media.is_empty()) {
             return self.take();
         }
+        let mut now = api.now_ms();
         for index in 0..MAX_FILES_PER_CALL {
-            if (index > 0 && !api.receive_time_left())
-                || matches!(self.fetch_one(api, cfg), FileStep::Waiting)
+            if self
+                .files_deadline_ms
+                .is_some_and(|deadline| now >= deadline)
+                || (index > 0 && !api.receive_time_left())
             {
                 break;
             }
+            let step = self.fetch_one(api, cfg, now);
             if self.front_is(|front| front.media.is_empty()) {
                 return self.take();
             }
+            now = api.now_ms();
+            if matches!(step, FileStep::Waiting) {
+                break;
+            }
+        }
+        if self
+            .files_deadline_ms
+            .is_some_and(|deadline| now >= deadline)
+        {
+            let front = self.inbox.front_mut().expect("queued message");
+            let reason = "its message's files took longer than 50 s";
+            for media in front.media.drain(..) {
+                let _ = write!(
+                    front.content,
+                    "\n\n({} was not fetched: {reason})",
+                    media.file_name
+                );
+                self.events.push(Event::MediaSkipped {
+                    kind: media.kind,
+                    size: media.size,
+                    reason: reason.to_string(),
+                });
+            }
+            return self.take();
         }
         None
     }
@@ -274,6 +300,7 @@ impl Session {
 
     fn take(&mut self) -> Option<Inbound> {
         self.finish_file();
+        self.files_deadline_ms = None;
         let mut inbound = self.inbox.pop()?;
         for &id in &inbound.update_ids {
             self.poller.complete(id);
@@ -290,14 +317,18 @@ impl Session {
     }
 
     /// Fetch one file of the message at the front of the queue.
-    fn fetch_one<A: BotApi>(&mut self, api: &mut A, cfg: &TelegramConfig) -> FileStep {
-        let now = api.now_ms();
+    fn fetch_one<A: BotApi>(&mut self, api: &mut A, cfg: &TelegramConfig, now: u64) -> FileStep {
         let lookup_due = now >= self.fetch_retry_at_ms.max(self.get_file_after_ms);
         let front = self.inbox.front_mut().expect("queued message");
         let media = &front.media[0];
+        let max_bytes = cfg.max_media_bytes();
+        if lookup_due && media.size.is_none_or(|size| size <= max_bytes) {
+            self.files_deadline_ms
+                .get_or_insert_with(|| now.saturating_add(MESSAGE_FILES_BUDGET_MS));
+        }
         let is_photo = media.kind == MediaKind::Photo;
         let fetch = self.fetch.get_or_insert_with(|| Fetch::new(media));
-        let answer = match fetch.step(api, media, cfg.max_media_bytes(), lookup_due) {
+        let answer = match fetch.step(api, media, max_bytes, lookup_due) {
             Poll::Ready(answer) => answer,
             Poll::Pending if now < self.get_file_after_ms && self.fetch_flood_wait_ms == 0 => {
                 Err(FetchError::Permanent("getFile cooldown".into()))
@@ -404,12 +435,8 @@ impl Session {
             }
         }
 
-        if !self.learn_username(api, cfg, now) {
-            return;
-        }
         let answer = self.answer.take().expect("completed poll");
-        if matches!(&answer, Err(error) if error == PREEMPTED || error == "ConnectionLimitReached")
-        {
+        if matches!(&answer, Err(error) if receive_slot_unavailable(error)) {
             return;
         }
         let now = api.now_ms();
@@ -449,17 +476,24 @@ impl Session {
             .and_then(ApiReply::result)
             .and_then(Value::as_array);
         let empty_answer = batch.is_some_and(Vec::is_empty);
-        let page_start = batch
-            .filter(|batch| batch.len() >= crate::poll::POLL_LIMIT as usize)
-            .and_then(|batch| {
-                batch
-                    .iter()
-                    .filter_map(|update| update["update_id"].as_i64())
-                    .min()
-            });
+        let limit = self.poller.limit();
+        let page = match batch.filter(|updates| updates.len() >= limit as usize) {
+            None => UpdatePage::Partial,
+            Some(_) if limit < POLL_LIMIT => UpdatePage::ReducedFull,
+            Some(updates) => UpdatePage::Full {
+                first_id: updates.iter().filter_map(|u| u["update_id"].as_i64()).min(),
+            },
+        };
+        let previous_offset = self.poller.offset();
         let (updates, notice) = self.poller.record(now, &answer, interval_ms);
+        if self.poller.offset() < previous_offset {
+            self.inbox.restart_sequence();
+        }
         self.events.extend(notice.map(Event::Poll));
         let answered = self.poller.trouble().is_none();
+        if self.bot.username != cfg.bot_username {
+            self.bot.username.clone_from(&cfg.bot_username);
+        }
         for (id, update) in updates {
             match parse_update(update, cfg, &self.bot) {
                 Parsed::Message(message) => self.inbox.accept(*message, now),
@@ -471,13 +505,13 @@ impl Session {
                     self.poller.complete(id);
                     self.turn_away(&stranger, cfg, now);
                 }
-                Parsed::NeedsUsername | Parsed::Skip => self.poller.complete(id),
+                Parsed::Skip => self.poller.complete(id),
             }
         }
         if !answered {
             return;
         }
-        for id in self.inbox.settle(now, page_start) {
+        for id in self.inbox.settle(now, page) {
             self.poller.complete(id);
         }
         if waiting.is_none() {
@@ -511,47 +545,6 @@ impl Session {
         self.server_wait_ms = timeout * 1000;
         self.probing = self.poller.probes();
         self.updates = Some(api.begin("getUpdates", &self.poller.request(timeout)));
-    }
-
-    /// Returns false while a batch is waiting for the bot identity.
-    fn learn_username(&mut self, api: &mut impl BotApi, cfg: &TelegramConfig, now: u64) -> bool {
-        if cfg.bot_username.is_some() && self.bot.username != cfg.bot_username {
-            self.bot.username.clone_from(&cfg.bot_username);
-        }
-        // Discover the username only if an actual update needs it. Keep
-        // the very same batch for parsing once the lookup has answered.
-        if self.bot.username.is_none() && cfg.mention_only && now >= self.username_retry_at_ms {
-            let needs_name = self.lookup.is_some()
-                || self
-                    .answer
-                    .as_ref()
-                    .and_then(|a| a.as_ref().ok())
-                    .filter(|reply| reply.ok())
-                    .and_then(ApiReply::result)
-                    .and_then(Value::as_array)
-                    .is_some_and(|batch| {
-                        batch.iter().any(|u| {
-                            matches!(parse_update(u, cfg, &self.bot), Parsed::NeedsUsername)
-                        })
-                    });
-            if needs_name {
-                let lookup = self
-                    .lookup
-                    .get_or_insert_with(|| ReceiveCall::new("getMe", json!({})));
-                let Poll::Ready(result) = lookup.step(api) else {
-                    return false;
-                };
-                match result.and_then(username) {
-                    Ok(name) => self.bot.username = Some(name),
-                    Err(error) => {
-                        self.username_retry_at_ms = now.saturating_add(USERNAME_RETRY_MS);
-                        self.events.push(Event::UsernameUnknown(error));
-                    }
-                }
-            }
-        }
-        self.lookup = None;
-        true
     }
 
     fn collect_answer(&mut self) -> bool {
@@ -706,20 +699,41 @@ impl Session {
         check_chat(cfg, chat_id)?;
         let started = api.now_ms();
         let timeout_ms = cfg.approval_timeout_secs.saturating_mul(1_000);
+        let deadline = started.saturating_add(timeout_ms);
+        let no_answer = || {
+            format!(
+                "telegram: no approval answer within {} s",
+                cfg.approval_timeout_secs
+            )
+        };
 
         // Only one prompt can run on this instance, so two free places here
         // stay available for its decision.
+        let feedback_deadline = deadline.min(started.saturating_add(FEEDBACK_WAIT_MS));
         while self.approval_feedback.len() + 2 > APPROVAL_CAPACITY {
-            if !self.advance_effect(api) {
+            self.advance_effect(api);
+            if self.approval_feedback.len() + 2 <= APPROVAL_CAPACITY {
+                if api.now_ms() >= deadline {
+                    return Err(no_answer());
+                }
+                break;
+            }
+            let left = feedback_deadline.saturating_sub(api.now_ms());
+            if left == 0 {
                 return Err(
                     "telegram: previous approval feedback is pending; prompt not sent".into(),
                 );
             }
+            api.sleep_ms(left.min(APPROVAL_POLL_MS));
         }
 
+        let prompt = request.html();
+        if !fits_message(&prompt, TextStyle::Raw("HTML")) {
+            return Err("telegram: tool name is too long for an approval prompt".into());
+        }
         let mut body = json!({
             "chat_id": target.chat,
-            "text": request.html(),
+            "text": prompt,
             "parse_mode": "HTML",
             "reply_markup": keyboard(approval_id),
         });
@@ -748,7 +762,6 @@ impl Session {
             .filter(|id| *id > 0)
             .ok_or("telegram sendMessage (approval) returned no prompt message id")?;
 
-        let deadline = started.saturating_add(timeout_ms);
         let mut waiting = Waiting {
             id: approval_id.to_string(),
             chat_id,
@@ -793,9 +806,6 @@ impl Session {
                 "reply_markup": { "inline_keyboard": [] },
             }),
         );
-        Err(format!(
-            "telegram: no approval answer within {} s",
-            cfg.approval_timeout_secs
-        ))
+        Err(no_answer())
     }
 }

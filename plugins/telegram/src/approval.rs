@@ -5,8 +5,8 @@
 
 use serde_json::{json, Value};
 
-use crate::format::escape_html;
-use crate::telegram::{is_user_allowed, Callback, TelegramConfig};
+use crate::format::{escape_html, truncate_utf16};
+use crate::telegram::{is_user_allowed, Callback, TelegramConfig, MAX_MESSAGE_CHARS};
 
 const HEADING: &str = "Tool approval required";
 const TOOL_LABEL: &str = "Tool";
@@ -29,24 +29,37 @@ impl Request {
         }
     }
 
+    fn plain_with_summary(&self, summary: &str) -> String {
+        format!(
+            "🔧 {HEADING}\n\n{}{TOOL_LABEL}: {}\n{summary}\n\n{TAP_INSTRUCTION}",
+            self.position_line(),
+            self.tool_name,
+        )
+    }
+
+    fn summary(&self) -> String {
+        let fixed_units = self.plain_with_summary("").encode_utf16().count();
+        let available = MAX_MESSAGE_CHARS.saturating_sub(fixed_units);
+        let prefix = truncate_utf16(&self.arguments_summary, available);
+        if prefix.len() == self.arguments_summary.len() {
+            return prefix.to_owned();
+        }
+        format!("{}…", truncate_utf16(prefix, available.saturating_sub(1)))
+    }
+
     /// The prompt for Telegram's HTML parse mode.
     pub fn html(&self) -> String {
         format!(
             "🔧 <b>{HEADING}</b>\n\n{}{TOOL_LABEL}: <code>{}</code>\n{}\n\n{TAP_INSTRUCTION}",
             escape_html(&self.position_line()),
             escape_html(&self.tool_name),
-            escape_html(&self.arguments_summary),
+            escape_html(&self.summary()),
         )
     }
 
     /// The same prompt as plain text, for when Telegram refuses the HTML.
     pub fn plain(&self) -> String {
-        format!(
-            "🔧 {HEADING}\n\n{}{TOOL_LABEL}: {}\n{}\n\n{TAP_INSTRUCTION}",
-            self.position_line(),
-            self.tool_name,
-            self.arguments_summary,
-        )
+        self.plain_with_summary(&self.summary())
     }
 }
 

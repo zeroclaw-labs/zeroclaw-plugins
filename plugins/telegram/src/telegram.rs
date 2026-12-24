@@ -18,6 +18,14 @@ pub const MAX_MEDIA_MB: u64 = 20;
 /// An album is delivered once no new member has arrived for this long and a
 /// later poll has completed.
 pub const ALBUM_SETTLE_MS: u64 = 700;
+/// Maximum quiet time a full, reduced page can keep an album gathering.
+const REDUCED_PAGE_ALBUM_WAIT_MS: u64 = 30_000;
+/// Completed polls, counting the one that brought the last member, before a
+/// full, reduced page may settle an album. Pages double after each good
+/// answer, so six later ones with no failure among them end on a page of at
+/// least 32 updates, more than an album holds. A smaller page at that count
+/// means requests failed in between.
+const REDUCED_PAGE_ALBUM_POLLS: u32 = 7;
 /// How replies are streamed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,12 +70,11 @@ pub struct TelegramConfig {
     /// to Telegram as `parse_mode` with the text unchanged.
     #[serde(default)]
     pub parse_mode: Option<String>,
-    /// In groups, deliver only messages that mention the bot or reply to it.
+    /// In groups, require a mention or a reply with words. Needs `bot_username`.
     #[serde(default)]
     pub mention_only: bool,
     /// The bot's username, without `@`. Reported to the host as the bot's
-    /// handle and used for `mention_only`; when unset the plugin asks
-    /// Telegram for it the first time `mention_only` needs it.
+    /// handle. Required when `mention_only` is enabled.
     #[serde(default)]
     pub bot_username: Option<String>,
     #[serde(default)]
@@ -167,6 +174,11 @@ impl TelegramConfig {
             .bot_username
             .map(|name| name.trim().trim_start_matches('@').to_string())
             .filter(|name| !name.is_empty());
+        if cfg.mention_only && cfg.bot_username.is_none() {
+            return Err(
+                "telegram: mention_only needs bot_username (the bot's username, without @)".into(),
+            );
+        }
         cfg.parse_mode = cfg
             .parse_mode
             .map(|mode| mode.trim().to_string())
@@ -176,6 +188,10 @@ impl TelegramConfig {
         cfg.approval_timeout_secs = cfg.approval_timeout_secs.clamp(5, 600);
         cfg.max_media_mb = cfg.max_media_mb.clamp(1, MAX_MEDIA_MB);
         Ok(cfg)
+    }
+
+    pub(crate) fn admits_sender(&self, identities: &[String]) -> bool {
+        self.allowed_users.is_empty() || is_user_allowed(identities, &self.allowed_users)
     }
 
     /// How reply text is formatted.
@@ -209,12 +225,12 @@ pub enum TextStyle<'a> {
     Raw(&'a str),
 }
 
-/// The bot's own identity, as far as the plugin knows it.
+/// The bot's own identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BotIdentity {
     /// The numeric id, which is the part of the token before the colon.
     pub id: Option<i64>,
-    /// The username without `@`, from config or from `getMe`.
+    /// The username without `@`, from config.
     pub username: Option<String>,
 }
 
@@ -263,6 +279,8 @@ pub struct Inbound {
     pub update_ids: Vec<i64>,
     pub id: String,
     pub sender: String,
+    /// Intake identities used to recheck allowed_users before hand-over.
+    pub(crate) sender_identities: Vec<String>,
     pub reply_target: String,
     pub content: String,
     /// Unix milliseconds.
@@ -311,9 +329,6 @@ pub struct Message {
 pub enum Parsed {
     Message(Box<Message>),
     Callback(Callback),
-    /// `mention_only` could not be decided because the bot's username is not
-    /// known yet. The message is dropped, as the built-in channel does.
-    NeedsUsername,
     /// A message from someone `allowed_users` does not admit.
     NotAllowed(Stranger),
     /// Nothing this plugin delivers.
@@ -422,8 +437,17 @@ pub fn contains_bot_mention(text: &str, bot_username: &str) -> bool {
         if ch != '@' {
             continue;
         }
-        if text[..at].chars().next_back().is_some_and(is_username_char) {
-            continue;
+        let before = &text[..at];
+        let prefix = before.trim_end_matches(is_username_char);
+        let command_len = before.len() - prefix.len();
+        if command_len > 0 {
+            let is_command = command_len <= 32
+                && prefix
+                    .strip_suffix('/')
+                    .is_some_and(|lead| lead.is_empty() || lead.ends_with(char::is_whitespace));
+            if !is_command {
+                continue;
+            }
         }
         let start = at + 1;
         let end = text[start..]
@@ -722,7 +746,7 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
     }
     // After the checks above, so only a message this plugin would have
     // delivered earns its sender a notice.
-    if !cfg.allowed_users.is_empty() && !is_user_allowed(&ids, &cfg.allowed_users) {
+    if !cfg.admits_sender(&ids) {
         // A caption can contribute to an album, but only a supported media
         // member makes the album deliverable and earns the sender a notice.
         if album.is_some() && media.is_none() {
@@ -747,12 +771,11 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
     }
 
     let reply_to_bot = is_reply_to_bot(message, bot.id);
+    let words = text.or(caption);
     let addressed = if cfg.mention_only && is_group(message) {
-        let Some(username) = bot.username.as_deref() else {
-            return Parsed::NeedsUsername;
-        };
-        let words = text.or(caption);
-        let mentioned = words.is_some_and(|words| contains_bot_mention(words, username));
+        let mentioned = bot.username.as_deref().is_some_and(|username| {
+            words.is_some_and(|words| contains_bot_mention(words, username))
+        });
         if album.is_none() && !(mentioned || (reply_to_bot && words.is_some())) {
             return Parsed::Skip;
         }
@@ -784,6 +807,7 @@ pub fn parse_update(update: &Value, cfg: &TelegramConfig, bot: &BotIdentity) -> 
     let inbound = Inbound {
         id: message_key(chat_id, message_id),
         sender: sender.clone(),
+        sender_identities: ids,
         update_ids: vec![update_id],
         reply_target,
         content: context.apply(body),
@@ -918,6 +942,14 @@ impl Album {
     }
 }
 
+/// How much of the update stream a completed request could show.
+#[derive(Clone, Copy)]
+pub enum UpdatePage {
+    Partial,
+    Full { first_id: Option<i64> },
+    ReducedFull,
+}
+
 /// Messages waiting for the host, and albums still gathering their members.
 #[derive(Default)]
 pub struct Inbox {
@@ -1002,19 +1034,27 @@ impl Inbox {
     }
 
     /// Note a completed poll and move settled albums to the ready queue.
-    pub fn settle(&mut self, now_ms: u64, full_page_first: Option<i64>) -> Vec<i64> {
+    pub fn settle(&mut self, now_ms: u64, page: UpdatePage) -> Vec<i64> {
         let mut skipped = Vec::new();
         let mut index = 0;
         while index < self.albums.len() {
             let album = &mut self.albums[index];
             album.polls_since = album.polls_since.saturating_add(1);
-            // The poll that brought the last member does not count.
-            let settled = album.polls_since >= 2
-                && now_ms.saturating_sub(album.last_member_ms) >= ALBUM_SETTLE_MS;
-            // A full page may hide siblings. Release older work and see the
-            // page starting at this album before deciding it is complete.
-            let obscured = full_page_first.is_some_and(|first| first < album.first.update_ids[0]);
-            if settled && !obscured {
+            let quiet_ms = now_ms.saturating_sub(album.last_member_ms);
+            let quiet = album.polls_since >= 2 && quiet_ms >= ALBUM_SETTLE_MS;
+            let settled = match page {
+                UpdatePage::Partial => quiet,
+                UpdatePage::Full { first_id } => {
+                    quiet && first_id.is_none_or(|first| first >= album.first.update_ids[0])
+                }
+                // Even a page starting at this album may end inside it, and
+                // the first pages after an outage are the smallest.
+                UpdatePage::ReducedFull => {
+                    album.polls_since >= REDUCED_PAGE_ALBUM_POLLS
+                        && quiet_ms >= REDUCED_PAGE_ALBUM_WAIT_MS
+                }
+            };
+            if settled {
                 let album = self.albums.remove(index);
                 if album.admitted() {
                     self.held.push((album.chat_id, finish_album(album)));
@@ -1036,6 +1076,21 @@ impl Inbox {
             }
         }
         skipped
+    }
+
+    /// No more members can arrive for an old album. Keep deliverable work,
+    /// but its IDs no longer identify updates that the host can confirm.
+    pub fn restart_sequence(&mut self) {
+        for album in self.albums.drain(..) {
+            if album.admitted() {
+                self.held.push((album.chat_id, finish_album(album)));
+            }
+        }
+        self.held.sort_by_key(|(_, inbound)| inbound.update_ids[0]);
+        self.ready.extend(self.held.drain(..).map(|(_, msg)| msg));
+        for inbound in &mut self.ready {
+            inbound.update_ids.clear();
+        }
     }
 
     /// The next message for the host.

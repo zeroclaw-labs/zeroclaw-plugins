@@ -547,57 +547,47 @@ fn health_comes_from_the_last_poll_and_goes_stale() {
 }
 
 #[test]
-fn mention_only_learns_the_username_and_says_so_when_it_cannot() {
-    let cfg = TelegramConfig {
+fn a_mention_only_batch_handles_private_text_group_mentions_and_buttons_together() {
+    let mut cfg = TelegramConfig {
         mention_only: true,
+        bot_username: Some("zc_bot".into()),
+        register_commands: false,
         ..TelegramConfig::default()
     };
-    let group = |update_id: i64, text: &str| {
-        json!({ "update_id": update_id, "message": {
-            "message_id": update_id, "date": 1, "chat": { "id": -7, "type": "group" },
-            "from": { "id": 42, "username": "alice" }, "text": text,
-        }})
+    let group = |id, text| {
+        let mut update = text_update(id, 42, id, text);
+        update["message"]["chat"] = json!({"id": -7, "type": "group"});
+        update
     };
     let mut api = Script::default();
-    api.answer("getMe", Err("ConnectionTimeout".to_string()));
-    api.answer("getMe", Err("ConnectionTimeout".to_string()));
-    api.updates(json!([group(1, "@zc_bot hi")]));
+    api.updates(json!([
+        text_update(1, 7, 1, "private"),
+        press(2, "approval:gone:approve", 7, 7),
+        group(3, "@zc_bot ping"),
+    ]));
     let mut session = session();
-    // Unknown username: the message is dropped, as the built-in channel does.
-    assert!(session.next_message(&mut api, &cfg).is_none());
-    assert_eq!(api.methods(), vec!["getUpdates", "getMe"]);
-    api.now += RETRY_PAUSE_MS;
-    assert!(session.next_message(&mut api, &cfg).is_none());
     assert_eq!(
-        session.events,
-        vec![Event::UsernameUnknown("ConnectionTimeout".to_string())]
+        session.next_message(&mut api, &cfg).unwrap().content,
+        "private"
+    );
+    assert_eq!(session.poller.offset(), 3); // the button was handled in the same pass
+    assert_eq!(
+        session.next_message(&mut api, &cfg).unwrap().content,
+        "@zc_bot ping"
+    );
+    assert_eq!(api.methods(), ["getUpdates", "answerCallbackQuery"]);
+    assert_eq!(
+        api.bodies("answerCallbackQuery")[0]["callback_query_id"],
+        "cb2"
     );
 
-    // Not asked again within the minute.
-    api.now = 30_000;
-    session.next_message(&mut api, &cfg);
-    assert_eq!(api.count("getMe"), 2);
-
-    api.now = 61_000;
-    api.answer("getMe", ok(json!({ "id": 999, "username": "zc_bot" })));
-    api.updates(json!([
-        group(2, "@zc_bot hi again"),
-        group(3, "not for the bot")
-    ]));
-    let delivered = session.next_message(&mut api, &cfg).expect("addressed");
-    assert_eq!(delivered.content, "@zc_bot hi again");
-    assert!(session.next_message(&mut api, &cfg).is_none());
-
-    // A configured username needs no request at all.
-    let configured = TelegramConfig {
-        bot_username: Some("zc_bot".to_string()),
-        ..cfg
-    };
-    let mut api = Script::default();
-    api.updates(json!([group(4, "@zc_bot ping")]));
-    assert!(Session::default()
-        .next_message(&mut api, &configured)
-        .is_some());
+    cfg.bot_username = Some("new_bot".into());
+    api.updates(json!([group(4, "@zc_bot ping"), group(5, "/new@new_bot")]));
+    assert_eq!(
+        session.next_message(&mut api, &cfg).unwrap().update_ids,
+        [5]
+    );
+    assert_eq!(session.poller.offset(), 6);
     assert_eq!(api.count("getMe"), 0);
 }
 
@@ -1086,6 +1076,44 @@ fn a_mark_telegram_has_no_reaction_for_is_refused_without_a_request() {
 // ── drafts ───────────────────────────────────────────────────────────────────
 
 #[test]
+fn a_flood_limited_draft_keeps_its_visible_text_and_waits_before_editing_again() {
+    for (retry_after, wait_ms) in [(3, 3_000), (90, 60_000)] {
+        let mut api = Script::default();
+        let mut drafts = Drafts::default();
+        api.answer("sendMessage", ok(json!({"message_id": 321})));
+        send_draft(&mut api, &mut drafts, "5", "visible").unwrap();
+
+        api.now = 1_000;
+        api.call_ms = 20;
+        api.answer("editMessageText", flood(retry_after));
+        update_draft(&mut api, &mut drafts, 1_000, "5", "321", "next").unwrap();
+        let resume_at = 1_020 + wait_ms;
+        for (at, text) in [(1_020, "next"), (resume_at - 1, "newer")] {
+            api.now = at;
+            update_draft(&mut api, &mut drafts, 1_000, "5", "321", text).unwrap();
+        }
+        assert_eq!(api.count("editMessageText"), 1);
+
+        // The same message id in another chat has its own timer.
+        api.call_ms = 0;
+        update_draft(&mut api, &mut drafts, 1_000, "6", "321", "other chat").unwrap();
+        assert_eq!(api.count("editMessageText"), 2);
+
+        api.now = resume_at;
+        update_draft(&mut api, &mut drafts, 1_000, "5", "321", "visible").unwrap();
+        assert_eq!(api.count("editMessageText"), 2);
+        update_draft(&mut api, &mut drafts, 1_000, "5", "321", "next").unwrap();
+        let edits = api.bodies("editMessageText");
+        assert_eq!(edits.len(), 3);
+        assert_eq!(
+            edits[2],
+            &json!({ "chat_id": "5", "message_id": 321, "text": "next" })
+        );
+        assert_eq!(api.slept_ms, 0);
+    }
+}
+
+#[test]
 fn a_draft_is_posted_then_edited_no_more_often_than_the_interval() {
     let mut api = Script::default();
     let mut drafts = Drafts::default();
@@ -1118,7 +1146,7 @@ fn a_draft_is_posted_then_edited_no_more_often_than_the_interval() {
     );
     assert_eq!(edits[1]["text"], json!("text 20"));
 
-    // A refused edit is not an error and does not reset the clock.
+    // Telegram already has the text. The next change waits the normal interval.
     api.now = 10_000;
     api.answer(
         "editMessageText",
@@ -1128,6 +1156,10 @@ fn a_draft_is_posted_then_edited_no_more_often_than_the_interval() {
         update_draft(&mut api, &mut drafts, 1_000, "555", "321", "same"),
         Ok(())
     );
+    api.now += 999;
+    update_draft(&mut api, &mut drafts, 1_000, "555", "321", "next").expect("ok");
+    assert_eq!(api.count("editMessageText"), 3);
+    api.now += 1;
     update_draft(&mut api, &mut drafts, 1_000, "555", "321", "next").expect("ok");
     assert_eq!(api.count("editMessageText"), 4);
     // An id that is not a Telegram message id is ignored.
@@ -1300,6 +1332,57 @@ fn shell_request() -> Request {
         arguments_summary: "rm -rf <build>".to_string(),
         position: Some((2, 3)),
     }
+}
+
+#[test]
+fn approval_prompts_only_shorten_a_summary_that_exceeds_the_utf16_budget() {
+    let mut request = shell_request();
+    let plain_header = "🔧 Tool approval required\n\nTool call 2 of 3\nTool: shell\n";
+    let html_header =
+        "🔧 <b>Tool approval required</b>\n\nTool call 2 of 3\nTool: <code>shell</code>\n";
+    let footer = "\n\nTap a button below:";
+    assert_eq!(
+        request.plain(),
+        format!("{plain_header}rm -rf <build>{footer}")
+    );
+    assert_eq!(
+        request.html(),
+        format!("{html_header}rm -rf &lt;build&gt;{footer}")
+    );
+
+    let available = 4_096 - plain_header.encode_utf16().count() - footer.encode_utf16().count();
+    request.arguments_summary = "a".repeat(available);
+    assert_eq!(
+        request.plain(),
+        format!("{plain_header}{}{footer}", request.arguments_summary)
+    );
+
+    request.arguments_summary = "<🦀".repeat(5_000);
+    let plain = request.plain();
+    assert!((4_095..=4_096).contains(&plain.encode_utf16().count()));
+    let summary = plain
+        .strip_prefix(plain_header)
+        .unwrap()
+        .strip_suffix(footer)
+        .unwrap();
+    let prefix = summary.strip_suffix('…').unwrap();
+    assert!(request.arguments_summary.starts_with(prefix));
+    assert_eq!(
+        request.html(),
+        format!("{html_header}{}{footer}", summary.replace('<', "&lt;"))
+    );
+}
+
+#[test]
+fn an_approval_with_a_tool_name_that_cannot_fit_fails_before_posting() {
+    let mut request = shell_request();
+    request.tool_name = "x".repeat(4_096);
+    let mut api = Script::default();
+    assert_eq!(
+        session().request_approval(&mut api, &TelegramConfig::default(), "5", &request, "id"),
+        Err("telegram: tool name is too long for an approval prompt".into())
+    );
+    assert!(api.calls.is_empty());
 }
 
 #[test]
@@ -1902,6 +1985,7 @@ fn refreshing_the_same_bots_token_keeps_the_batch_and_clears_the_park() {
 fn a_private_chat_in_mention_only_mode_needs_no_identity_lookup() {
     let cfg = TelegramConfig {
         mention_only: true,
+        bot_username: Some("zc_bot".into()),
         ..TelegramConfig::default()
     };
     let mut api = Script::default();
@@ -2560,6 +2644,62 @@ fn a_sender_who_is_not_allowed_is_told_once_in_a_private_chat() {
 }
 
 #[test]
+fn removing_a_queued_sender_confirms_their_text_or_photo_without_contacting_them() {
+    for photo in [false, true] {
+        let mut cfg = TelegramConfig {
+            allowed_users: vec!["7".into(), "5".into()],
+            register_commands: false,
+            download_media: true,
+            ..TelegramConfig::default()
+        };
+        let second = if photo {
+            photo_update(2, 100)
+        } else {
+            text_update(2, 5, 2, "revoked")
+        };
+        let mut api = Script::default();
+        api.backlog.extend([text_update(1, 7, 1, "first"), second]);
+        let mut session = session();
+        assert_eq!(
+            session.next_message(&mut api, &cfg).unwrap().content,
+            "first"
+        );
+        assert_eq!(session.inbox.len(), 1);
+        cfg.allowed_users.pop();
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        assert_eq!(session.poller.offset(), 3);
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        assert_eq!(api.bodies("getUpdates")[1]["offset"], 3);
+        assert_eq!(api.methods(), ["getUpdates", "getUpdates"]);
+        assert!(session.events.is_empty());
+    }
+}
+
+#[test]
+fn a_revoked_album_releases_the_next_queued_sender_in_the_same_call() {
+    let mut cfg = TelegramConfig {
+        allowed_users: vec!["*".into()],
+        download_media: true,
+        register_commands: false,
+        ..TelegramConfig::default()
+    };
+    let mut later = text_update(3, 7, 3, "still allowed");
+    later["message"]["chat"] = json!({"id": -5, "type": "group"});
+    let mut api = Script::default();
+    api.backlog.extend([album_photo(1), album_photo(2), later]);
+    let mut session = session();
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    cfg.allowed_users = vec!["7".into()];
+    api.now = 700;
+    let message = session.next_message(&mut api, &cfg).unwrap();
+    assert_eq!(message.sender, "user7");
+    assert_eq!(message.content, "still allowed");
+    assert_eq!(session.poller.offset(), 4);
+    assert_eq!(api.methods(), ["getUpdates", "getUpdates"]);
+    assert!(session.events.is_empty());
+}
+
+#[test]
 fn without_allowed_users_nobody_is_turned_away_here() {
     // The host's peer groups are the gate then, and the plugin cannot see them.
     let cfg = TelegramConfig {
@@ -2623,11 +2763,11 @@ fn what_a_person_is_shown_is_not_sent_again_after_an_interruption() {
     assert_eq!(api.count("sendMessage"), 1);
 
     // A lookup changes nothing at Telegram, so it is simply asked again.
-    api.answer("getMe", Err(PREEMPTED.into()));
-    let mut lookup = ReceiveCall::new("getMe", json!({}));
+    api.answer("getFile", Err(PREEMPTED.into()));
+    let mut lookup = ReceiveCall::new("getFile", json!({"file_id": "photo"}));
     assert!(lookup.step(&mut api).is_pending());
     assert!(lookup.step(&mut api).is_ready());
-    assert_eq!(api.count("getMe"), 2);
+    assert_eq!(api.count("getFile"), 2);
 }
 
 #[test]
@@ -2970,8 +3110,8 @@ fn a_pending_file_connect_retry_is_inspected_once_per_call() {
     api.clock_reads.set(0);
     api.now = RETRY_PAUSE_MS - 1;
     assert!(session.next_message(&mut api, &cfg).is_none());
-    // One clock check at the file and one at its pending connect retry.
-    assert_eq!(api.clock_reads.get(), 2);
+    // Check the file deadline on entry and after stepping the pending connect retry once.
+    assert_eq!(api.clock_reads.get(), 3);
     assert_eq!(api.count("getFile"), 1);
     api.now += 1;
     assert_eq!(
@@ -3376,7 +3516,7 @@ fn three_or_four_outstanding_feedback_entries_leave_room_before_posting() {
         register_commands: false,
         ..TelegramConfig::default()
     };
-    for outstanding in [3, 4] {
+    for (outstanding, delay) in [(3, 0), (4, 0), (3, 125), (4, 125)] {
         let mut session = session();
         let mut api = Script::default();
         decide_prompt(&mut session, &mut api, &cfg, 1);
@@ -3384,7 +3524,15 @@ fn three_or_four_outstanding_feedback_entries_leave_room_before_posting() {
         if outstanding == 3 {
             session.next_message(&mut api, &cfg);
         }
+        let pending = if outstanding == 3 {
+            "editMessageText"
+        } else {
+            "answerCallbackQuery"
+        };
+        api.delay(pending, delay);
         decide_prompt(&mut session, &mut api, &cfg, 3);
+        assert_eq!(api.count("sendMessage"), 3);
+        assert!(api.slept_ms >= delay);
         for _ in 0..8 {
             session.next_message(&mut api, &cfg);
         }
@@ -3406,42 +3554,664 @@ fn three_or_four_outstanding_feedback_entries_leave_room_before_posting() {
 #[test]
 fn a_pending_feedback_pair_can_prevent_posting_another_card() {
     let cfg = TelegramConfig::default();
-    let mut session = session();
-    let mut api = Script::default();
-    decide_prompt(&mut session, &mut api, &cfg, 1);
-    decide_prompt(&mut session, &mut api, &cfg, 2);
-    api.delay("answerCallbackQuery", 50);
-    let error = session
-        .request_approval(&mut api, &cfg, "5", &shell_request(), "3")
-        .unwrap_err();
-    assert!(error.contains("prompt not sent"));
-    assert_eq!(api.count("sendMessage"), 2);
-    api.now += 50;
-    decide_prompt(&mut session, &mut api, &cfg, 3);
-    assert_eq!(api.count("sendMessage"), 3);
+    for delay in [5_050, u64::MAX] {
+        let mut session = session();
+        let mut api = Script::default();
+        decide_prompt(&mut session, &mut api, &cfg, 1);
+        decide_prompt(&mut session, &mut api, &cfg, 2);
+        api.delay("answerCallbackQuery", delay);
+        let error = session
+            .request_approval(&mut api, &cfg, "5", &shell_request(), "3")
+            .unwrap_err();
+        assert!(error.contains("previous approval feedback is pending; prompt not sent"));
+        assert_eq!(api.slept_ms, 5_000);
+        assert_eq!(api.count("answerCallbackQuery"), 1);
+        assert_eq!(api.count("sendMessage"), 2);
+        if delay == 5_050 {
+            api.now += 50;
+            decide_prompt(&mut session, &mut api, &cfg, 3);
+            assert_eq!(api.count("sendMessage"), 3);
+        }
+    }
 }
 
 #[test]
-fn a_cold_group_username_lookup_yields_until_the_next_listener_call() {
+fn a_lower_sequence_is_delivered_once_and_confirmed() {
+    let cfg = TelegramConfig::default();
+    let mut session = session();
+    let mut api = Script::default();
+    api.updates(json!([text_update(900_000, 5, 1, "before")]))
+        .updates(json!([text_update(400_000, 5, 2, "after")]));
+    for text in ["before", "after"] {
+        assert_eq!(session.next_message(&mut api, &cfg).unwrap().content, text);
+    }
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    let offsets: Vec<_> = api
+        .bodies("getUpdates")
+        .iter()
+        .map(|body| body["offset"].as_i64().unwrap())
+        .collect();
+    assert_eq!(offsets, [0, 900_001, 400_001]);
+}
+
+#[test]
+fn a_replay_from_an_in_flight_request_is_distinct_from_a_restart() {
+    let mut poller = Poller::default();
+    let old = ok(json!([{"update_id": 9}, {"update_id": 10}]));
+    poller.request(0);
+    poller.record(0, &old, 0);
+    poller.complete(9);
+    assert_eq!(poller.request(30)["offset"], 10);
+    poller.complete(10);
+    let replay = ok(json!([{"update_id": 10}, {"update_id": 11}]));
+    let (updates, _) = poller.record(1, &replay, 0);
+    assert_eq!(updates.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [11]);
+    assert_eq!(poller.request(30)["offset"], 11);
+    let restarted = ok(json!([{"update_id": 4}]));
+    assert_eq!(poller.record(2, &restarted, 0).0.len(), 1);
+    poller.complete(11);
+    assert_eq!(poller.offset(), 4);
+    poller.complete(4);
+    assert_eq!(poller.offset(), 5);
+}
+
+#[test]
+fn an_old_queued_message_cannot_confirm_a_reused_id() {
+    let cfg = TelegramConfig::default();
+    let mut api = Script::default();
+    let mut session = session();
+    api.updates(json!([
+        text_update(900_000, 5, 1, "handed over"),
+        text_update(900_001, 5, 2, "old")
+    ]));
+    assert_eq!(
+        session.next_message(&mut api, &cfg).unwrap().content,
+        "handed over"
+    );
+    api.updates(json!([
+        text_update(400_000, 5, 3, "restart"),
+        text_update(900_001, 5, 4, "reused"),
+        press(900_002, "approval:id:approve", 5, 5)
+    ]));
+    assert_eq!(
+        session.request_approval(&mut api, &cfg, "5", &shell_request(), "id"),
+        Ok(Decision::Approve)
+    );
+    for (text, offset) in [("old", 400_000), ("restart", 400_001), ("reused", 900_003)] {
+        assert_eq!(session.next_message(&mut api, &cfg).unwrap().content, text);
+        assert_eq!(session.poller.offset(), offset);
+    }
+}
+
+#[test]
+fn unreadable_update_pages_shrink_and_good_pages_grow() {
+    let mut poller = Poller::default();
+    let error = Err("reading the response failed".to_string());
+    for limit in [100, 25, 6] {
+        assert_eq!(poller.request(0)["limit"], limit);
+        poller.record(0, &error, 0);
+    }
+    assert_eq!(poller.request(0)["limit"], 1);
+    poller.record(0, &ok(json!([])), 0);
+    for code in [401, 409, 429, 500, 400] {
+        assert_eq!(poller.request(0)["limit"], 2);
+        poller.record(0, &refused(code, "refused"), 0);
+    }
+    assert_eq!(poller.request(0)["limit"], 2);
+    poller.record(0, &ok(json!([])), 0);
+    for limit in [4, 1, 1] {
+        assert_eq!(poller.request(0)["limit"], limit);
+        poller.record(0, &error, 0);
+    }
+    for limit in [1, 2, 4, 8, 16, 32, 64, 100, 100] {
+        assert_eq!(poller.request(0)["limit"], limit);
+        poller.record(0, &ok(json!([])), 0);
+    }
+}
+
+#[test]
+fn a_full_reduced_page_can_still_hide_album_members() {
+    let cfg = TelegramConfig::default();
+    let mut session = session();
+    let mut api = Script::default();
+    let photo = |id, group| {
+        let mut photo = photo_update(id, 10);
+        photo["message"]["media_group_id"] = json!(group);
+        photo
+    };
+    api.updates(json!([photo(1, "first"), photo(50, "later")]));
+    api.answer("getUpdates", Err("response exceeded the size limit".into()));
+    api.backlog.push(photo(1, "first"));
+    api.backlog
+        .extend((2..50).map(|id| json!({"update_id": id})));
+    api.backlog.extend([photo(50, "later"), photo(51, "later")]);
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    api.now = 700;
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    api.now = 1_700;
+    for limit in [25, 50] {
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        assert_eq!(api.bodies("getUpdates").last().unwrap()["limit"], limit);
+        assert_eq!(session.poller.offset(), 0);
+    }
+    assert_eq!(
+        session.next_message(&mut api, &cfg).unwrap().update_ids,
+        [1]
+    );
+    assert!(session.inbox.gathering());
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    api.now += 700;
+    assert_eq!(
+        session.next_message(&mut api, &cfg).unwrap().update_ids,
+        [50, 51]
+    );
+}
+
+fn fail_next_update_page(session: &mut Session, api: &mut Script, cfg: &TelegramConfig) {
+    api.now = session.poller.next_at_ms();
+    api.answer("getUpdates", Err("reading the response failed".into()));
+    assert!(session.next_message(api, cfg).is_none());
+    assert_eq!(session.poller.trouble(), Some(Trouble::Unreachable));
+}
+
+fn album_photo(id: i64) -> Value {
+    let mut update = photo_update(id, 10);
+    update["message"]["media_group_id"] = json!("g");
+    update["message"]["chat"] = json!({"id": -5, "type": "group"});
+    update["message"].as_object_mut().unwrap().remove("caption");
+    update
+}
+
+#[test]
+fn full_one_update_pages_keep_an_album_until_its_addressed_caption_arrives() {
     let cfg = TelegramConfig {
         mention_only: true,
-        register_commands: false,
+        bot_username: Some("zc_bot".into()),
         ..TelegramConfig::default()
     };
     let mut api = Script::default();
     let mut session = session();
-    let mut message = text_update(1, 5, 1, "@topic_bot hello");
-    message["message"]["chat"] = json!({"type":"group","id":-7});
-    api.updates(json!([message]));
-    api.delay("getMe", 1);
-    api.answer("getMe", ok(json!({"username":"topic_bot"})));
+    for _ in 0..3 {
+        fail_next_update_page(&mut session, &mut api, &cfg);
+    }
+    let mut second = album_photo(2);
+    second["message"]["caption"] = json!("@zc_bot look");
+    api.backlog.extend([album_photo(1), second]);
+
+    for attempt in 0..2 {
+        if attempt == 1 {
+            fail_next_update_page(&mut session, &mut api, &cfg);
+        }
+        api.now = session.poller.next_at_ms();
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        assert_eq!(api.bodies("getUpdates").last().unwrap()["limit"], 1);
+        assert!(session.inbox.gathering());
+        assert_eq!(session.poller.offset(), 0);
+    }
+    // The full page of two brings the caption. The next page witnesses quiet.
+    api.now = session.poller.next_at_ms();
     assert!(session.next_message(&mut api, &cfg).is_none());
-    assert_eq!(api.methods(), ["getUpdates", "getMe"]);
-    api.now = 500;
+    assert_eq!(api.bodies("getUpdates").last().unwrap()["limit"], 2);
+    api.now += 700;
+    let whole = session.next_message(&mut api, &cfg).unwrap();
+    assert_eq!(whole.update_ids, [1, 2]);
+    assert_eq!(whole.content, "[Photo]\n\n[Photo]\n\n@zc_bot look");
+    assert_eq!(session.poller.offset(), 3);
+}
+
+#[test]
+fn replaying_six_members_after_a_failed_poll_keeps_the_ten_photo_album_open() {
+    let cfg = TelegramConfig::default();
+    for initial_limit in [6, 12] {
+        let mut api = Script::default();
+        let mut session = session();
+        for _ in 0..2 {
+            fail_next_update_page(&mut session, &mut api, &cfg);
+        }
+        if initial_limit == 12 {
+            api.updates(json!([text_update(1, 7, 1, "before the album")]));
+            api.now = session.poller.next_at_ms();
+            assert!(session.next_message(&mut api, &cfg).is_some());
+        }
+        api.backlog.extend((10..16).map(album_photo));
+        api.now = session.poller.next_at_ms();
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        assert_eq!(
+            api.bodies("getUpdates").last().unwrap()["limit"],
+            initial_limit
+        );
+
+        api.backlog.extend((16..20).map(album_photo));
+        fail_next_update_page(&mut session, &mut api, &cfg);
+        // A failure at 12 backs down to three, then success grows to six.
+        // A failure at 24 replays the original six immediately.
+        let replay_limits: &[u32] = if initial_limit == 6 { &[3, 6] } else { &[6] };
+        for &limit in replay_limits {
+            api.now = session.poller.next_at_ms();
+            assert!(session.next_message(&mut api, &cfg).is_none());
+            assert_eq!(api.bodies("getUpdates").last().unwrap()["limit"], limit);
+            assert!(session.inbox.gathering());
+        }
+        api.now = session.poller.next_at_ms();
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        api.now += 700;
+        let whole = session.next_message(&mut api, &cfg).unwrap();
+        assert_eq!(whole.update_ids, (10..20).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_reduced_full_page_settles_an_album_after_thirty_seconds_and_six_later_polls() {
+    let cfg = TelegramConfig::default();
+    let mut api = Script::default();
+    let mut session = session();
+    for _ in 0..3 {
+        fail_next_update_page(&mut session, &mut api, &cfg);
+    }
+    api.backlog.extend([album_photo(1), album_photo(2)]);
+    api.now = session.poller.next_at_ms();
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    api.now += 700;
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    let last_member = api.now;
+
+    // A failure before every pair keeps the pages at one and two updates,
+    // both full. Six of them complete well inside 30 s and settle nothing.
+    for _ in 0..3 {
+        fail_next_update_page(&mut session, &mut api, &cfg);
+        for limit in [1, 2] {
+            api.now = session.poller.next_at_ms();
+            assert!(session.next_message(&mut api, &cfg).is_none());
+            assert_eq!(api.bodies("getUpdates").last().unwrap()["limit"], limit);
+            assert!(session.inbox.gathering());
+        }
+    }
+    assert!(api.now < last_member + 29_999);
+    fail_next_update_page(&mut session, &mut api, &cfg);
+    api.now = last_member + 29_999;
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert_eq!(api.bodies("getUpdates").last().unwrap()["limit"], 1);
+    assert!(session.inbox.gathering());
+    api.now += 1;
+    let whole = session.next_message(&mut api, &cfg).unwrap();
+    assert_eq!(api.bodies("getUpdates").last().unwrap()["limit"], 2);
+    assert_eq!(whole.update_ids, [1, 2]);
+    assert_eq!(session.poller.offset(), 3);
+}
+
+#[test]
+fn replays_after_an_outage_do_not_settle_a_three_photo_album_before_its_caption() {
+    let cfg = TelegramConfig {
+        mention_only: true,
+        bot_username: Some("zc_bot".into()),
+        ..TelegramConfig::default()
+    };
+    let mut api = Script::default();
+    let mut session = session();
+    // Two photos are read before the outage. The captioned third reaches
+    // Telegram while the listener cannot.
+    api.backlog.extend([album_photo(1), album_photo(2)]);
+    api.now = session.poller.next_at_ms();
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert!(session.inbox.gathering());
+    let mut third = album_photo(3);
+    third["message"]["caption"] = json!("@zc_bot look");
+    api.backlog.push(third);
+    for _ in 0..3 {
+        fail_next_update_page(&mut session, &mut api, &cfg);
+    }
+    // Both replays are full pages that end inside the album.
+    api.now = session.poller.next_at_ms().max(api.now + 45_000);
+    for limit in [1, 2] {
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        assert_eq!(api.bodies("getUpdates").last().unwrap()["limit"], limit);
+        assert!(session.inbox.gathering());
+        assert_eq!(session.poller.offset(), 0);
+        api.now = session.poller.next_at_ms();
+    }
+    // The page of four shows the caption.
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert_eq!(api.bodies("getUpdates").last().unwrap()["limit"], 4);
+    api.now += 700;
+    let whole = session.next_message(&mut api, &cfg).unwrap();
+    assert_eq!(whole.update_ids, [1, 2, 3]);
+    assert_eq!(session.poller.offset(), 4);
+}
+
+#[test]
+fn the_first_page_after_an_outage_does_not_settle_an_album_it_cut_off() {
+    let cfg = TelegramConfig {
+        mention_only: true,
+        bot_username: Some("zc_bot".into()),
+        ..TelegramConfig::default()
+    };
+    let mut api = Script::default();
+    let mut session = session();
+    // One photo is read before the outage. Its captioned sibling reaches
+    // Telegram while the listener cannot.
+    api.backlog.push(album_photo(1));
+    api.now = session.poller.next_at_ms();
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert!(session.inbox.gathering());
+    let mut second = album_photo(2);
+    second["message"]["caption"] = json!("@zc_bot look");
+    api.backlog.push(second);
+    for _ in 0..3 {
+        fail_next_update_page(&mut session, &mut api, &cfg);
+    }
+    // A minute later the first good answer is a full page of one. It cannot
+    // show where the album ends, however long the album has been quiet.
+    api.now = session.poller.next_at_ms().max(api.now + 60_000);
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert_eq!(api.bodies("getUpdates").last().unwrap()["limit"], 1);
+    assert!(session.inbox.gathering());
+    assert_eq!(session.poller.offset(), 0);
+    // The next page is twice the size and brings the caption.
+    api.now = session.poller.next_at_ms();
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert_eq!(api.bodies("getUpdates").last().unwrap()["limit"], 2);
+    api.now += 700;
+    let whole = session.next_message(&mut api, &cfg).unwrap();
+    assert_eq!(whole.update_ids, [1, 2]);
+    assert_eq!(whole.content, "[Photo]\n\n[Photo]\n\n@zc_bot look");
+    assert_eq!(session.poller.offset(), 3);
+}
+
+#[test]
+fn repeated_download_timeouts_release_the_next_chat_at_fifty_seconds() {
+    let cfg = TelegramConfig {
+        download_media: true,
+        ..TelegramConfig::default()
+    };
+    let mut session = session();
+    let mut api = Script::default();
+    api.updates(json!([photo_update(1, 10), text_update(2, 7, 2, "next")]));
+    for _ in 0..3 {
+        api.delay("download", 22_000);
+        api.downloads
+            .push_back(Err("receive request timed out".into()));
+    }
+    for now in [0, 22_000, 22_250, 44_250, 44_500, 49_999] {
+        api.now = now;
+        assert!(session.next_message(&mut api, &cfg).is_none());
+    }
+    api.now = 50_000;
+    let photo = session.next_message(&mut api, &cfg).unwrap();
+    assert!(photo.attachments.is_empty());
+    assert!(photo
+        .content
+        .ends_with("(photo_5_1.jpg was not fetched: its message's files took longer than 50 s)"));
+    assert_eq!(api.count("getFile"), 3);
+    assert_eq!(
+        session.events,
+        [Event::MediaSkipped {
+            kind: MediaKind::Photo,
+            size: Some(10),
+            reason: "its message's files took longer than 50 s".into(),
+        }]
+    );
     assert_eq!(
         session.next_message(&mut api, &cfg).unwrap().content,
-        "@topic_bot hello"
+        "next"
     );
-    assert_eq!(api.count("getMe"), 1);
-    assert_eq!(api.slept_ms, 0);
+}
+
+#[test]
+fn a_file_deadline_keeps_finished_files_and_starts_fresh_for_the_next_message() {
+    let cfg = TelegramConfig {
+        download_media: true,
+        ..TelegramConfig::default()
+    };
+    for count in [2, 3] {
+        let mut session = session();
+        let mut api = Script::default();
+        api.backlog.extend((1..=count).map(|id| {
+            let mut photo = photo_update(id, 10);
+            photo["message"]["media_group_id"] = json!("group");
+            photo
+        }));
+        api.backlog.push(photo_update(count + 1, 10));
+        api.delay("getFile", 0);
+        api.delay("getFile", 60_000);
+        api.delay("getFile", 60_000);
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        api.now = 700;
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        api.now += 50_000;
+        let album = session.next_message(&mut api, &cfg).unwrap();
+        assert_eq!(album.attachments.len(), 1);
+        assert_eq!(album.attachments[0].file_name, "photo_5_1.jpg");
+        for id in 2..=count {
+            assert!(album.content.contains(&format!(
+                "(photo_5_{id}.jpg was not fetched: its message's files took longer than 50 s)"
+            )));
+        }
+        assert_eq!(session.events.len(), (count - 1) as usize);
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        api.now += 49_999;
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        api.now += 1;
+        let next = session.next_message(&mut api, &cfg).unwrap();
+        assert_eq!(next.update_ids, [count + 1]);
+        assert!(next
+            .content
+            .contains("its message's files took longer than 50 s"));
+        assert_eq!(api.count("getFile"), 3);
+    }
+}
+
+#[test]
+fn a_group_reply_with_words_is_delivered_and_plain_group_text_is_skipped() {
+    let cfg = TelegramConfig {
+        mention_only: true,
+        bot_username: Some("zc_bot".into()),
+        ..TelegramConfig::default()
+    };
+    let mut session = session();
+    let mut api = Script::default();
+    let mut plain = text_update(2, 5, 2, "plain");
+    plain["message"]["chat"] = json!({"type": "group", "id": -7});
+    let mut reply = plain.clone();
+    reply["update_id"] = json!(1);
+    reply["message"]["message_id"] = json!(1);
+    reply["message"]["text"] = json!("reply");
+    reply["message"]["reply_to_message"] = json!({"from": {"id": 999}});
+    api.updates(json!([reply])).updates(json!([plain]));
+    assert_eq!(
+        session.next_message(&mut api, &cfg).unwrap().content,
+        "> @unknown:\n> [Message]\n\nreply"
+    );
+    assert_eq!(api.count("getMe"), 0);
+    assert!(session.next_message(&mut api, &cfg).is_none());
+    assert_eq!(api.count("getMe"), 0);
+    assert_eq!(session.poller.offset(), 3);
+}
+
+#[test]
+fn a_parked_listener_checks_for_a_new_token_every_five_seconds() {
+    let cfg = TelegramConfig::default();
+    for (failure, wait_ms) in [
+        (refused(401, "Unauthorized"), 60_000),
+        (refused(409, "Conflict"), 35_000),
+        (flood(180), 180_000),
+    ] {
+        let mut session = session();
+        let mut api = Script::default();
+        api.answer("getUpdates", failure);
+        assert!(session.next_message(&mut api, &cfg).is_none());
+        assert_eq!(session.poller.next_at_ms(), wait_ms);
+        for at in [5_000, 10_000] {
+            assert!(!session.needs_service(at - 1));
+            assert!(session.needs_service(at));
+            assert!(!session.needs_service(at));
+            api.now = at;
+            assert!(session.next_message(&mut api, &cfg).is_none());
+            assert_eq!(api.methods(), ["getUpdates"]);
+        }
+        session.refresh_token();
+        api.updates(json!([text_update(1, 5, 1, "back")]));
+        assert!(session.needs_service(api.now));
+        assert_eq!(
+            session.next_message(&mut api, &cfg).unwrap().content,
+            "back"
+        );
+        assert_eq!(api.methods(), ["getUpdates", "getUpdates"]);
+        assert_eq!(api.now, 10_000);
+    }
+}
+
+#[test]
+fn telegram_descriptions_redact_token_shapes_in_poll_notices_and_send_errors() {
+    let secret = "Az0_-".repeat(7);
+    let detail = format!("代理 /bot123456789:{secret}/send 123456:{secret} 12:34 1234567890");
+    let redacted = "代理 /bot[bot token]/send [bot token] 12:34 1234567890";
+    let answer = refused(401, &detail);
+    let mut poller = Poller::default();
+    let (_, notice) = poller.record(0, &answer, 0);
+    assert!(matches!(notice, Some(Notice::Failed { detail, .. }) if detail == redacted));
+    let mut api = Script::default();
+    api.answer("sendMessage", answer);
+    let error = deliver(&mut api, TextStyle::Plain, "5", "hello", &[]).unwrap_err();
+    assert_eq!(
+        error,
+        format!("telegram sendMessage failed (401: {redacted})")
+    );
+
+    let ordinary = "Forbidden: blocked at 12:34 on chat 1234567890";
+    assert_eq!(refused(403, ordinary).unwrap().description(), ordinary);
+    let prefix = "x".repeat(188);
+    let long = format!("{prefix}123456:{secret}");
+    assert_eq!(
+        refused(400, &long).unwrap().description(),
+        format!("{prefix}[bot token]")
+    );
+}
+
+#[test]
+fn inbound_text_reaches_the_host_with_token_shapes_intact() {
+    let text = format!("inspect /bot123456:{}/send", "s".repeat(30));
+    let mut api = Script::default();
+    api.updates(json!([text_update(1, 5, 1, &text)]));
+    let message = session()
+        .next_message(&mut api, &TelegramConfig::default())
+        .unwrap();
+    assert_eq!(message.content, text);
+}
+
+#[test]
+fn telegram_captions_filenames_quotes_and_operator_names_preserve_token_shapes() {
+    let cfg = TelegramConfig {
+        download_media: true,
+        ..TelegramConfig::default()
+    };
+    let token = format!("123456:{}", "s".repeat(30));
+    let mut session = session();
+    let mut api = Script::default();
+    api.updates(json!([{"update_id": 1, "message": {
+        "message_id": 1, "chat": {"id": 5, "type": "private"}, "from": {"id": 5},
+        "document": {"file_id": token, "file_name": format!("{token}.pdf")},
+        "caption": token, "reply_to_message": {"text": token}
+    }}]));
+    let message = session.next_message(&mut api, &cfg).unwrap();
+    assert_eq!(
+        message.content,
+        format!("> @unknown:\n> {token}\n\n[Document: {token}.pdf]\n\n{token}")
+    );
+    assert_eq!(message.attachments[0].file_name, format!("{token}.pdf"));
+    assert_eq!(api.bodies("getFile")[0]["file_id"], token);
+
+    let mut callback = press(2, "approval:id:approve", 5, 5);
+    callback["callback_query"]["from"]["first_name"] = json!(token);
+    api.updates(json!([callback]));
+    assert_eq!(
+        session.request_approval(&mut api, &cfg, "5", &shell_request(), "id"),
+        Ok(Decision::Approve)
+    );
+    for _ in 0..2 {
+        session.next_message(&mut api, &cfg);
+    }
+    assert_eq!(
+        api.bodies("editMessageText")[0]["text"],
+        format!("✅ Approved by {token}: shell")
+    );
+}
+
+#[test]
+fn url_files_and_uploads_wait_out_short_flood_limits() {
+    let file = Attachment {
+        file_name: "report.pdf".into(),
+        mime_type: None,
+        data: vec![1],
+    };
+    for upload in [false, true] {
+        let (text, files): (&str, &[Attachment]) = if upload {
+            ("", std::slice::from_ref(&file))
+        } else {
+            ("https://example.com/report.pdf", &[])
+        };
+        for (wait, refusals, slept, sent) in [
+            (1, 1, 1_000, true),
+            (30, 1, 0, false),
+            (1, 3, 2_000, false),
+            (10, 2, 10_000, false),
+        ] {
+            let mut api = Script::default();
+            for _ in 0..refusals {
+                api.answer("sendDocument", flood(wait));
+            }
+            let result = deliver(&mut api, TextStyle::Plain, "5", text, files);
+            if sent {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "telegram sendDocument rate limited (429: Too Many Requests)"
+                );
+            }
+            assert_eq!(api.slept_ms, slept);
+            assert_eq!(
+                api.count("sendDocument") + api.uploads.len(),
+                refusals + usize::from(sent)
+            );
+            assert_eq!(api.count("sendMessage"), 0);
+        }
+    }
+}
+
+#[test]
+fn the_feedback_wait_uses_the_third_approvals_deadline() {
+    let cfg = TelegramConfig {
+        approval_timeout_secs: 5,
+        ..TelegramConfig::default()
+    };
+    let mut session = session();
+    let mut api = Script::default();
+    decide_prompt(&mut session, &mut api, &cfg, 1);
+    decide_prompt(&mut session, &mut api, &cfg, 2);
+    api.delay("answerCallbackQuery", 4_900);
+    api.delay("getUpdates", 100);
+    api.updates(json!([press(3, "approval:3:approve", 5, 5)]));
+    let error = session
+        .request_approval(&mut api, &cfg, "5", &shell_request(), "3")
+        .unwrap_err();
+    assert_eq!(error, "telegram: no approval answer within 5 s");
+    assert_eq!(api.now, 5_000);
+    assert_eq!(api.count("sendMessage"), 3);
+}
+
+#[test]
+fn longer_streamed_text_with_the_same_visible_prefix_skips_the_edit() {
+    let mut api = Script::default();
+    let mut drafts = Drafts::default();
+    let prefix = "🦀".repeat(2048);
+    let id = send_draft(&mut api, &mut drafts, "5", "").unwrap().unwrap();
+    api.now += 1_000;
+    update_draft(&mut api, &mut drafts, 1_000, "5", &id, &prefix).unwrap();
+    for suffix in ["more", "more still"] {
+        api.now += 1_000;
+        let text = format!("{prefix}{suffix}");
+        update_draft(&mut api, &mut drafts, 1_000, "5", &id, &text).unwrap();
+    }
+    assert_eq!(api.count("editMessageText"), 1);
+    assert_eq!(api.bodies("editMessageText")[0]["text"], prefix);
 }

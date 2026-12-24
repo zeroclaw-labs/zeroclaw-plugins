@@ -121,10 +121,8 @@ impl ApiReply {
             .get("description")
             .and_then(Value::as_str)
             .unwrap_or("no description");
-        text.chars()
-            .filter(|ch| !ch.is_control())
-            .take(200)
-            .collect()
+        let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        redact_bot_tokens(clean).chars().take(200).collect()
     }
 
     /// The wait Telegram asks for on a flood limit: `parameters.retry_after`,
@@ -151,6 +149,45 @@ impl ApiReply {
     pub fn summary(&self) -> String {
         format!("{}: {}", self.error_code(), self.description())
     }
+}
+
+/// Remove token-shaped runs from a diagnostic before truncation.
+fn redact_bot_tokens(text: String) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i - start < 6 || bytes.get(i) != Some(&b':') {
+            continue;
+        }
+        let secret = i + 1;
+        let mut end = secret;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+        {
+            end += 1;
+        }
+        if end - secret >= 30 {
+            out.push_str(&text[copied..start]);
+            out.push_str("[bot token]");
+            copied = end;
+            i = end;
+        }
+    }
+    if copied == 0 {
+        return text;
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 /// A file sent as one part of a multipart request.

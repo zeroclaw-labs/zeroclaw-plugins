@@ -35,6 +35,7 @@ pub const MAX_INLINE_WAIT_MS: u64 = 10_000;
 pub const DRAFT_PLACEHOLDER: &str = "...";
 /// Draft edit times kept per instance.
 const MAX_TRACKED_DRAFTS: usize = 256;
+const MAX_DRAFT_FLOOD_WAIT_SECS: u64 = 60;
 /// The error a download gives for a file over the size it was allowed.
 pub const TOO_LARGE: &str = "larger than the limit";
 /// The largest file uploaded in one call.
@@ -88,32 +89,21 @@ pub fn notice_body(chat_id: i64, notice: &str) -> Value {
     })
 }
 
-enum Posted {
-    Sent,
-    /// Telegram's flood limit, after the retries that fit in the call.
-    RateLimited(ApiReply),
-    Failed(ApiReply),
-}
-
-/// Send one request, waiting out a short flood limit and sending again.
-fn post<A: BotApi>(
+/// Wait out short, explicit flood refusals within the original send budget.
+fn post_with<A: BotApi>(
     api: &mut A,
     method: &str,
-    body: &Value,
     started_ms: u64,
-) -> Result<Posted, String> {
+    mut send: impl FnMut(&mut A) -> Result<ApiReply, String>,
+) -> Result<ApiReply, String> {
     let mut retries = 0;
     loop {
-        let reply = call_retrying(api, method, body)
-            .map_err(|error| format!("telegram {method} failed ({error})"))?;
-        if reply.ok() {
-            return Ok(Posted::Sent);
-        }
+        let reply = send(api).map_err(|error| format!("telegram {method} failed ({error})"))?;
         let Some(wait_secs) = reply
             .retry_after_secs()
             .filter(|_| reply.refusal_code() == Some(429))
         else {
-            return Ok(Posted::Failed(reply));
+            return Ok(reply);
         };
         let wait_ms = wait_secs.saturating_mul(1_000);
         let elapsed = api.now_ms().saturating_sub(started_ms);
@@ -121,11 +111,25 @@ fn post<A: BotApi>(
             || wait_ms > MAX_INLINE_WAIT_MS
             || elapsed.saturating_add(wait_ms) >= CALL_BUDGET_MS
         {
-            return Ok(Posted::RateLimited(reply));
+            return Err(format!(
+                "telegram {method} rate limited ({})",
+                reply.send_failure()
+            ));
         }
         api.sleep_ms(wait_ms);
         retries += 1;
     }
+}
+
+fn post<A: BotApi>(
+    api: &mut A,
+    method: &str,
+    body: &Value,
+    started_ms: u64,
+) -> Result<ApiReply, String> {
+    post_with(api, method, started_ms, |api| {
+        call_retrying(api, method, body)
+    })
 }
 
 fn progress(sent: usize, total: usize) -> String {
@@ -172,25 +176,18 @@ pub fn send_text<A: BotApi>(
         let mut refused = None;
         let mut sent = false;
         if let Some(body) = formatted {
-            match post(api, "sendMessage", &body, started_ms)
-                .map_err(|error| format!("{error}{}", progress(index, total)))?
-            {
-                Posted::Sent => sent = true,
-                Posted::RateLimited(reply) => {
-                    return Err(format!(
-                        "telegram sendMessage rate limited ({}){}",
-                        reply.send_failure(),
-                        progress(index, total)
-                    ));
-                }
-                Posted::Failed(reply) if !reply.formatting_refused() => {
-                    return Err(format!(
-                        "telegram sendMessage failed ({}){}",
-                        reply.send_failure(),
-                        progress(index, total)
-                    ));
-                }
-                Posted::Failed(reply) => refused = Some(reply),
+            let reply = post(api, "sendMessage", &body, started_ms)
+                .map_err(|error| format!("{error}{}", progress(index, total)))?;
+            if reply.ok() {
+                sent = true;
+            } else if reply.formatting_refused() {
+                refused = Some(reply);
+            } else {
+                return Err(format!(
+                    "telegram sendMessage failed ({}){}",
+                    reply.send_failure(),
+                    progress(index, total)
+                ));
             }
         }
         if !sent {
@@ -199,38 +196,28 @@ pub fn send_text<A: BotApi>(
                     .map_err(|error| format!("{error}{}", progress(index, total)))?;
                 continue;
             }
-            match post(
+            let reply = post(
                 api,
                 "sendMessage",
                 &text_body(target, &marked, None),
                 started_ms,
             )
-            .map_err(|error| format!("{error}{}", progress(index, total)))?
-            {
-                Posted::Sent => {}
-                Posted::RateLimited(reply) => {
-                    return Err(format!(
-                        "telegram sendMessage rate limited ({}){}",
-                        reply.send_failure(),
-                        progress(index, total)
-                    ));
-                }
-                Posted::Failed(reply) => {
-                    let detail = match refused {
-                        Some(first) => {
-                            format!(
-                                "formatted {}; plain {}",
-                                first.summary(),
-                                reply.send_failure()
-                            )
-                        }
-                        None => reply.send_failure(),
-                    };
-                    return Err(format!(
-                        "telegram sendMessage failed ({detail}){}",
-                        progress(index, total)
-                    ));
-                }
+            .map_err(|error| format!("{error}{}", progress(index, total)))?;
+            if !reply.ok() {
+                let detail = match refused {
+                    Some(first) => {
+                        format!(
+                            "formatted {}; plain {}",
+                            first.summary(),
+                            reply.send_failure()
+                        )
+                    }
+                    None => reply.send_failure(),
+                };
+                return Err(format!(
+                    "telegram sendMessage failed ({detail}){}",
+                    progress(index, total)
+                ));
             }
         }
         if index + 1 < total {
@@ -252,8 +239,7 @@ fn send_url_attachment<A: BotApi>(
     let mut body = target.body();
     body[attachment.kind.field()] = json!(attachment.url);
     let method = attachment.kind.method();
-    let reply = call_retrying(api, method, &body)
-        .map_err(|error| format!("telegram {method} failed ({error})"))?;
+    let reply = post(api, method, &body, started_ms)?;
     if reply.ok() {
         return Ok(());
     }
@@ -268,7 +254,12 @@ fn send_url_attachment<A: BotApi>(
 }
 
 /// Upload a file's bytes.
-fn send_file<A: BotApi>(api: &mut A, target: &Target<'_>, file: &Attachment) -> Result<(), String> {
+fn send_file<A: BotApi>(
+    api: &mut A,
+    target: &Target<'_>,
+    file: &Attachment,
+    started_ms: u64,
+) -> Result<(), String> {
     if file.data.len() > MAX_UPLOAD_BYTES {
         return Err(format!(
             "telegram: {} is too large to upload ({} bytes, max {MAX_UPLOAD_BYTES})",
@@ -287,8 +278,9 @@ fn send_file<A: BotApi>(api: &mut A, target: &Target<'_>, file: &Attachment) -> 
         mime_type: file.mime_type.as_deref(),
         data: &file.data,
     };
-    let reply = upload_retrying(api, kind.method(), &fields, &part)
-        .map_err(|error| format!("telegram {} failed ({error})", kind.method()))?;
+    let reply = post_with(api, kind.method(), started_ms, |api| {
+        upload_retrying(api, kind.method(), &fields, &part)
+    })?;
     if reply.ok() {
         Ok(())
     } else {
@@ -345,7 +337,7 @@ pub fn deliver<A: BotApi>(
         send_parts(api, style, &target, &text, &urls, started_ms)?;
     }
     for file in files {
-        send_file(api, &target, file)?;
+        send_file(api, &target, file, started_ms)?;
     }
     Ok(())
 }
@@ -355,28 +347,57 @@ pub fn deliver<A: BotApi>(
 /// Message IDs are scoped to a chat. Two drafts there can be edited independently.
 #[derive(Debug, Default)]
 pub struct Drafts {
-    last_edit_ms: Vec<(String, i64, u64)>,
+    edits: Vec<DraftEdit>,
+    // An active wait survives eviction from the recent-edit cache.
+    flood_waits: Vec<DraftFloodWait>,
+}
+
+#[derive(Debug)]
+struct DraftFloodWait {
+    chat: String,
+    id: i64,
+    until_ms: u64,
+}
+
+#[derive(Debug)]
+struct DraftEdit {
+    chat: String,
+    id: i64,
+    at: u64,
+    text: String,
 }
 
 impl Drafts {
-    fn last(&self, chat: &str, id: i64) -> Option<u64> {
-        self.last_edit_ms
+    fn last(&self, chat: &str, id: i64) -> Option<&DraftEdit> {
+        self.edits
             .iter()
-            .find(|(known, message, _)| known == chat && *message == id)
-            .map(|(_, _, at)| *at)
+            .find(|edit| edit.chat == chat && edit.id == id)
     }
 
-    fn touch(&mut self, chat: &str, id: i64, now: u64) {
+    fn touch(&mut self, chat: &str, id: i64, now: u64, text: &str) {
         self.forget(chat, id);
-        if self.last_edit_ms.len() >= MAX_TRACKED_DRAFTS {
-            self.last_edit_ms.remove(0);
+        if self.edits.len() >= MAX_TRACKED_DRAFTS {
+            self.edits.remove(0);
         }
-        self.last_edit_ms.push((chat.to_string(), id, now));
+        self.edits.push(DraftEdit {
+            chat: chat.to_string(),
+            id,
+            at: now,
+            text: text.to_string(),
+        });
     }
 
     fn forget(&mut self, chat: &str, id: i64) {
-        self.last_edit_ms
-            .retain(|(known, message, _)| known != chat || *message != id);
+        self.edits.retain(|edit| edit.chat != chat || edit.id != id);
+        self.flood_waits
+            .retain(|wait| wait.chat != chat || wait.id != id);
+    }
+
+    fn flood_limited(&mut self, chat: &str, id: i64, now: u64) -> bool {
+        self.flood_waits.retain(|wait| now < wait.until_ms);
+        self.flood_waits
+            .iter()
+            .any(|wait| wait.chat == chat && wait.id == id)
     }
 }
 
@@ -414,12 +435,9 @@ pub fn send_draft<A: BotApi>(
     } else {
         content
     };
-    let reply = call_retrying(
-        api,
-        "sendMessage",
-        &text_body(&target, truncate_utf16(text, MAX_MESSAGE_CHARS), None),
-    )
-    .map_err(|error| format!("telegram sendMessage (draft) failed ({error})"))?;
+    let text = truncate_utf16(text, MAX_MESSAGE_CHARS);
+    let reply = call_retrying(api, "sendMessage", &text_body(&target, text, None))
+        .map_err(|error| format!("telegram sendMessage (draft) failed ({error})"))?;
     if !reply.ok() {
         return Err(format!(
             "telegram sendMessage (draft) failed ({})",
@@ -430,7 +448,7 @@ pub fn send_draft<A: BotApi>(
         .result()
         .and_then(|result| result["message_id"].as_i64())
         .ok_or("telegram sendMessage (draft) returned no message id")?;
-    drafts.touch(target.chat, id, api.now_ms());
+    drafts.touch(target.chat, id, api.now_ms(), text);
     Ok(Some(id.to_string()))
 }
 
@@ -451,14 +469,15 @@ pub fn update_draft<A: BotApi>(
     let Ok(message_id) = message_id.parse::<i64>() else {
         return Ok(());
     };
-    if drafts
-        .last(target.chat, message_id)
-        .is_some_and(|last| now.saturating_sub(last) < interval_ms)
-    {
+    if drafts.flood_limited(target.chat, message_id, now) {
+        return Ok(());
+    }
+    let last = drafts.last(target.chat, message_id);
+    if last.is_some_and(|edit| now.saturating_sub(edit.at) < interval_ms) {
         return Ok(());
     }
     let text = truncate_utf16(text, MAX_MESSAGE_CHARS);
-    if text.trim().is_empty() {
+    if last.is_some_and(|edit| edit.text == text) || text.trim().is_empty() {
         return Ok(());
     }
     let reply = api
@@ -468,9 +487,16 @@ pub fn update_draft<A: BotApi>(
         )
         .map_err(crate::api::send_transport_error)
         .map_err(|error| format!("telegram editMessageText failed ({error})"))?;
-    if reply.ok() {
-        drafts.touch(target.chat, message_id, api.now_ms());
-    } else if !reply.not_modified() {
+    if reply.ok() || reply.not_modified() {
+        drafts.touch(target.chat, message_id, api.now_ms(), text);
+    } else if let Some(secs) = reply.retry_after_secs() {
+        let wait_ms = secs.min(MAX_DRAFT_FLOOD_WAIT_SECS) * 1_000;
+        drafts.flood_waits.push(DraftFloodWait {
+            chat: target.chat.to_string(),
+            id: message_id,
+            until_ms: api.now_ms().saturating_add(wait_ms),
+        });
+    } else {
         return Err(format!(
             "telegram editMessageText failed ({})",
             reply.send_failure()
@@ -638,19 +664,6 @@ pub fn register_commands(api: &mut impl BotApi) -> Pending<ApiReply> {
             { "command": "stop", "description": "Cancel the current in-flight task" },
         ] }),
     )
-}
-
-pub fn username(reply: ApiReply) -> Result<String, String> {
-    if !reply.ok() {
-        return Err(reply.send_failure());
-    }
-    reply
-        .result()
-        .and_then(|result| result.get("username"))
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| "getMe returned no username".to_string())
 }
 
 /// Why a file was not fetched.

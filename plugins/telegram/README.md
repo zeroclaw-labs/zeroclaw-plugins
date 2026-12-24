@@ -95,11 +95,11 @@ example `'["a","b"]'`. The schema rejects keys it does not list.
 |---|---|---|---|
 | `bot_token` | string, secret, required |  | The token from [@BotFather](https://t.me/BotFather). |
 | `api_base_url` | URL | `https://api.telegram.org` | API origin. Override for a self-hosted Bot API server or a test mock, and grant that host. It receives the bot token: point it only at a host you trust. |
-| `allowed_users` | list of strings | no plugin-level gate | Usernames or numeric ids this instance listens to, on top of the host's peer groups. `["*"]` admits any sender with a usable username or numeric user id. Matching strips a leading `@` and ignores case. A private sender outside the list can receive a best-effort notice once a minute. |
+| `allowed_users` | list of strings | no plugin-level gate | Usernames or numeric ids this instance listens to, on top of the host's peer groups. `["*"]` admits any sender with a usable username or numeric user id. The plugin checks the list at intake and again before fetching files or handing over queued messages. Matching strips a leading `@` and ignores case. A private sender outside the list can receive a best-effort notice once a minute. |
 | `unauthorized_message` | string | the built-in channel's notice | What that sender is told. `{identity}` becomes their numeric id. |
 | `sender_identity` | `username` or `id` | `username` | What a sender is reported as. `username` falls back to the numeric id. |
-| `mention_only` | boolean | `false` | In groups, deliver only messages that mention the bot or reply to one of its messages. Private chats are never gated. |
-| `bot_username` | string | unset | The bot's username. Reported to the host as the bot's handle, which puts it in the agent's prompt. `mention_only` uses it; when it is unset the plugin asks Telegram. |
+| `mention_only` | boolean | `false` | Requires `bot_username`. In groups, deliver messages that mention the bot (including a command such as `/new@my_bot`) or reply to it with text or a caption. Private chats are never gated. |
+| `bot_username` | string | unset | The bot's username without `@`. Required with `mention_only`. The host uses it as the bot's handle in the agent's prompt. |
 | `parse_mode` | string | unset | Unset: replies are converted from Markdown to Telegram HTML. `plain`: text as is. Any other value (`HTML`, `MarkdownV2`) is passed to Telegram as `parse_mode` with the text unchanged. |
 | `stream_mode` | `off` or `partial` | `off` | `partial` writes the reply into one message as it streams. |
 | `draft_update_interval_ms` | integer, 250 to 60000 | `1000` | Shortest gap between two edits of the same draft message. |
@@ -118,7 +118,9 @@ or origins starts a fresh session when the plugin next reads the credentials.
 Three values are also read when the
 instance starts, because the host asks for them where config is not
 available: `stream_mode`, `approval_prompts` and `bot_username`. After
-changing one of those, reload (`POST /admin/reload`) or restart the daemon.
+changing one of those, reload (`POST /admin/reload`) or restart the daemon to
+update the host capabilities and handle. Mention filtering uses the current
+`bot_username` on each batch.
 
 ## How it behaves
 
@@ -142,17 +144,20 @@ each body without waiting. Each call reads up to 4 MiB per body, plus at
 most one stream read of up to 64 KiB to check for the end of the body.
 
 On the pinned host the listener checks again after 50 to 500 ms while idle.
-A ready message still waits for that host tick. File transfers, username
-lookups, command registration and answers to stale buttons also yield during
-network I/O. A foreground request that encounters the instance's connection
+A ready message still waits for that host tick. File transfers, command
+registration and answers to stale buttons also yield during network I/O. A foreground request that encounters the instance's connection
 limit can reclaim the receive connection and retry immediately.
 
 A batch with updates is followed up after handing over ready messages. While
 an album gathers, normal polling waits until the next album can settle
 before asking for a one-second server wait. The album settles after a later
-successful poll and at least 700 ms since its last new member. One addressed caption admits the album in a mention-only
-group. A later message in the same chat waits for the album. Other chats
-can proceed. An early response containing only replays or no updates is
+successful poll and at least 700 ms since its last new member. A full page
+of 100 can settle an album if the page starts at or after its first update.
+A full page requested with a smaller limit keeps every album gathering until
+30 seconds have passed since that album's last new member and six later
+polls have completed. One addressed
+caption admits the album in a mention-only group. A later message in the
+same chat waits for the album. Other chats can proceed. An early response containing only replays or no updates is
 paced by `poll_interval_ms`, capped at 700 ms while gathering. A full server wait
 counts toward this gap. If an empty idle poll has paid the gap, its successor
 can start in the same listener call while time remains. Approval feedback
@@ -160,7 +165,10 @@ or command registration waiting for a connection gets a chance at the
 released slot before this immediate restart. At the start of a listener call,
 a due intake request goes out before a queued notice or callback answer.
 If the connection slots are full, intake stays due at the same offset.
-Failed polls follow their own retry schedule.
+The plugin initially requests up to 100 updates. A transport failure, including
+an incomplete or oversized body, cuts the next page size to a quarter, rounded
+down to a minimum of one. A successful response doubles the page size up
+to 100. Telegram refusals keep the current page size.
 
 When `getUpdates` fails, the plugin logs the reason once, backs off, and logs
 once more when it works again. A single failure from the last row of the
@@ -169,17 +177,20 @@ or a change in health, and counts as an outage from the second in a row.
 
 | Telegram answers | The plugin |
 |---|---|
-| 401 or 404 (wrong or revoked token) | stops polling and probes after 60 s, doubling up to 30 minutes |
+| 401 or 404 (wrong or revoked token) | probes after 60 s, doubling up to 30 minutes |
 | 409 (another consumer, or a webhook is set) | retries after 35 s |
 | 429 | waits for `retry_after`, bounded to 1 s through 10 minutes |
 | 5xx, a non-API answer, or no answer | retries after 1 s, doubling up to 5 s (the built-in channel's fixed interval) |
+
+During any polling outage, the listener checks credentials every 5 s.
+A replacement token makes polling due immediately. An unchanged token
+preserves the retry time.
 
 `/health` uses observed poll results. Success stays fresh for 90 seconds.
 A first probe still in flight has no success to report. The host gives its
 first negative listener check a grace interval and normally checks again
 after 30 seconds. A standalone doctor check before polling starts still
-uses `getMe`. Group mention filtering only looks up a missing username
-when a received update needs it.
+uses `getMe`.
 
 Each message reaches the host with:
 
@@ -192,12 +203,18 @@ Each message reaches the host with:
 A host trap, cancellation or missed call deadline discards the store,
 including outstanding HTTP handles. The next instance starts with offset
 zero. Each `getUpdates` confirms only a contiguous prefix of observed updates
-that the plugin has handed to the host or deliberately skipped. An unfinished
-album, file download or message queued during approval holds that prefix
-back. A rebuild can replay a message already handed over while Telegram
+that the plugin has handed to the host or deliberately skipped. If Telegram
+restarts the sequence after an idle period and returns an ID below the
+requested offset, confirmation resumes at the lowest ID in that reply. An
+unfinished album, file download or message queued during approval holds
+that prefix back. A rebuild can replay a message already handed over while Telegram
 still retains it. The guest relies on Telegram to keep the unconfirmed work.
 
-Notices to private senders outside `allowed_users` are best effort. A running
+If a queued sender is removed from `allowed_users`, the plugin silently
+confirms their queued updates and continues with the next sender. This
+also applies to an album and its files.
+
+Notices to private senders outside `allowed_users` at intake are best effort. A running
 instance limits them to one per chat per minute and eight chats per minute.
 It drops notices when the queue is full. A rebuild loses the queue, the
 per-chat limits and the local update offset. A confirmed update can lose its
@@ -216,8 +233,10 @@ A reply over 4096 UTF-16 code units of rendered text is sent in parts
 marked `(continues...)` and `(continued)`. A split inside a code block closes and reopens the block, and
 a table is never cut inside a row: a long one continues under its header.
 
-A 429 is waited out when Telegram asks for 10 s or less, and fails the send
-otherwise. A split reply checks a 20 s budget before each new text part.
+For text, URL attachments and uploaded files, a 429 with a wait of at most
+10 s can be retried twice. Each wait must fit inside the original 20 s send
+budget. A longer wait or an exhausted budget returns a rate-limit error.
+A split reply also checks the budget before each new text part.
 Foreground HTTP uses the time left in the plugin's 26 s send budget, which
 leaves room under the default 30 s host deadline. A partial-send error
 reports how many parts were delivered.
@@ -238,10 +257,9 @@ some parts were delivered.
 an `http` or `https` URL. The plugin takes the markers out of the text, sends
 the text, and has Telegram fetch each URL. A reply that is nothing but one
 URL to a file is sent as that file. If Telegram definitively refuses the URL
-or the file type, the plugin sends the link as text. A flood limit or a transport failure ends
-the attempt with an error. A marker that names a path stays in the text
-because the plugin has no filesystem. Files the host attaches to a reply are uploaded, up to 20 MB
-each.
+or the file type, the plugin sends the link as text. A marker that names a path stays
+in the text because the plugin has no filesystem. Files the host attaches
+to a reply are uploaded, up to 20 MB each.
 
 **From Telegram.** A photo or document arrives as a line in the message,
 `[Photo]` or `[Document: name]`, followed by its caption. With
@@ -249,7 +267,15 @@ each.
 to the host, which uses them when its media pipeline is on
 (`media_pipeline.enabled`): images go to a vision model, audio is
 transcribed. Voice notes and audio are delivered only with `download_media`
-on. A structured Telegram `getFile` refusal with error code 400 or 403
+on.
+
+The plugin fetches a message's files before the host checks the sender
+against its peer groups. When enabling `download_media`, set `allowed_users`
+to the senders this instance should accept. Without that restriction, anyone
+who can message the bot can trigger downloads and hold up messages from
+other chats while the files are fetched.
+
+A structured Telegram `getFile` refusal with error code 400 or 403
 ends lookup immediately. A transient failure ends work on that file for the
 current call. The next attempt waits 250 ms, or Telegram's requested delay
 if it keeps the file's total flood wait within ten seconds. A longer wait
@@ -257,6 +283,9 @@ releases the message immediately with a line for each missing file. The
 plugin remembers the cooldown for up to ten minutes, even after the last
 attempt. Messages reaching a file lookup during that cooldown go through
 immediately with their missing-file lines.
+All files in one message share 50 seconds from the first lookup. At the
+deadline the listener hands over the files already fetched and adds a line
+for each missing file. The next message gets its own 50 seconds.
 A file that cannot be fetched after three tries, or is over
 `max_media_mb`, does not hold the message back: the message says which file
 is missing. Video, stickers and other kinds are not delivered, as in the
@@ -282,18 +311,29 @@ placeholder first, then the text so far at most once per
 reply that is longer than one message, or that carries files, replaces the
 draft with ordinary messages. In this mode the host shows no typing
 indicator and sends no separate tool-call notices. Each draft has its own
-edit timer. Cancellation reports a failed deletion unless Telegram confirms
-the message is already gone.
+edit timer. An edit whose visible text matches the last one is skipped,
+including later pieces with the same 4096-unit prefix. A “message is not
+modified” answer restarts the edit timer. If Telegram rate-limits a draft
+edit, the draft keeps its last visible text. Streamed pieces can update it
+again once Telegram's requested wait expires, capped at 60 seconds.
+Cancellation reports a failed deletion unless Telegram confirms the message
+is already gone.
 
 ### Approvals
 
 When a tool call needs approval, the plugin posts the request with three
 buttons, **Approve**, **Deny** and **Always**, and waits for a press. The
 first authorized press on that exact prompt message before the deadline decides.
+If the arguments summary would push the prompt past 4,096 UTF-16 units,
+the plugin shortens the summary and marks the cut with `…` in both the HTML
+prompt and its plain-text fallback. If the full tool name leaves too little
+room even after shortening the summary, the request fails before posting.
 After the decision returns to the host, the plugin sends the button
 acknowledgement and edits the card to say who decided. Each prompt needs
-room for both operations. If earlier feedback is still pending and there
-is too little room, the approval request fails before a new card is posted.
+room for both operations. When the queue lacks room, the plugin advances
+earlier feedback every 50 ms for up to 5 s. This wait counts toward the
+approval timeout. If the queue still lacks room, the request returns an
+error before posting a new card.
 The buttons can remain visible while the edit is queued, if delivery fails,
 or if the instance is rebuilt before Telegram applies the edit. Waiting
 for a connection slot preserves the feedback operation's delivery retries.
@@ -388,9 +428,10 @@ to the chat.
 
 State changes only: configured, polling failed (with the reason, Telegram's
 code and a hint), polling recovered, a file skipped, an approval press
-refused. Never the token, a URL, or message content. The token is part of
-every Bot API URL, so errors carry the name of a failure or Telegram's own
-description, never an address.
+refused. Transport errors use the failure name. When Telegram supplies an error
+description, logs and returned errors replace each bot-token pattern with
+`[bot token]` before truncating the description to 200 characters. Message
+text, filenames and names on approval cards retain token-shaped text.
 
 ## What's covered
 
