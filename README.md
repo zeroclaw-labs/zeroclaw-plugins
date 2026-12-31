@@ -139,9 +139,11 @@ and its layout is the required format:
    rustup target add wasm32-wasip2
    (cd plugins/<name> && cargo test --locked && cargo build --locked --target wasm32-wasip2 --release)
    ```
-6. Run the repository validation:
+6. Run the repository validation. Use the pinned packager image for the
+   registry tests because the golden archive contract depends on its DEFLATE
+   implementation:
    ```bash
-   python3 -m unittest discover -s tools/tests -p 'test_*.py'
+   tools/ci/run-packager-python.sh -m unittest discover -s tools/tests -p 'test_*.py'
    python3 tools/build-registry.py --retirements registry-retirements.json \
      --source-plugins plugins --check-metadata registry.json
    ```
