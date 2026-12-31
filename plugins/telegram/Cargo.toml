@@ -1,13 +1,15 @@
 # Standalone crate (own [workspace]): built for wasm32-wasip2 as a channel
-# plugin component; the pure `telegram` core (rlib) is host-tested with plain
-# `cargo test`. `waki` (the blocking wasi:http client) is a wasm-only dep so the
-# host test build never tries to compile it.
+# plugin component; the pure core (rlib), with the polling, formatting,
+# delivery and approval rules, is host-tested with plain `cargo test`.
+# `wasip2` provides the wasi:http bindings, used directly so every request
+# carries connect, first-byte, and between-bytes timeouts; it is a wasm-only
+# dep so the host test build never compiles it.
 [package]
 name = "telegram"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Telegram channel plugin for ZeroClaw: getUpdates long-poll + sendMessage over wasi:http."
+description = "Telegram channel plugin for ZeroClaw: the Bot API over wasi:http, with formatted replies, files, typing, reactions, streamed drafts and tool approvals."
 publish = false
 
 [lib]
@@ -18,9 +20,9 @@ wit-bindgen = "0.46"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# wasi:http client — only compiled for the wasm component, never on the host.
+# wasi:http bindings: only compiled for the wasm component, never on the host.
 [target.'cfg(target_family = "wasm")'.dependencies]
-waki = { version = "0.5.1", features = ["json"] }
+wasip2 = "1"
 
 [profile.release]
 opt-level = "s"
