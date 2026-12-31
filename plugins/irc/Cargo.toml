@@ -4,7 +4,7 @@
 # only in the wasm component, so `lib.rs` performs the I/O the core decides on.
 [package]
 name = "irc"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "IRC channel plugin for ZeroClaw: TLS, IRCv3 SASL (PLAIN or EXTERNAL), NickServ, paced text chat."

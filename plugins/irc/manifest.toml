@@ -1,5 +1,5 @@
 name = "irc"
-version = "0.2.0"
+version = "0.2.1"
 description = "IRC channel plugin for ZeroClaw: TLS, IRCv3 SASL (PLAIN or EXTERNAL), NickServ, paced text chat."
 author = "JordanTheJet"
 wasm_path = "irc.wasm"

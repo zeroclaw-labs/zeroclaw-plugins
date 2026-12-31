@@ -1,5 +1,5 @@
 name = "twitch"
-version = "0.2.0"
+version = "0.2.1"
 description = "Twitch channel plugin for ZeroClaw: Twitch chat over IRC on a host-mediated TLS socket."
 author = "JordanTheJet"
 wasm_path = "twitch.wasm"
