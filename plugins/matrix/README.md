@@ -1,6 +1,6 @@
 # Matrix text-only channel plugin
 
-Matrix 0.3.0 binds `wit/v0`, the plugin contract first released in ZeroClaw v0.8.6, with `plugins-wit-v0`. It needs ZeroClaw v0.8.6 or later; earlier hosts refuse it. Matrix 0.1.0 and 0.2.0 do not install on v0.8.6 and are withdrawn from the registry through `registry-retirements.json`; their release assets remain.
+Matrix 0.3.1 binds `wit/v0`, the plugin contract first released in ZeroClaw v0.8.6, with `plugins-wit-v0`. It needs ZeroClaw v0.8.6 or later; earlier hosts refuse it. Matrix 0.1.0 and 0.2.0 do not install on v0.8.6 and are withdrawn from the registry through `registry-retirements.json`; their release assets remain.
 
 The interface is still experimental and unfrozen: a later contract change in `wit/v0` requires a new Matrix version, and published versions are never rebuilt.
 
