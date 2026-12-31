@@ -264,6 +264,8 @@ class BuildRegistryTests(unittest.TestCase):
         self.assertTrue((out / "matrix-0.3.1.zip").is_file())
         self.assertFalse((out / "bridge-0.1.0.zip").exists())
 
+    # Run through tools/ci/run-packager-python.sh. The golden bytes depend on
+    # the pinned image's DEFLATE implementation; other zlib builds can differ.
     def test_archive_bytes_match_golden_packager_contract(self) -> None:
         wasm = (
             b"\x00" * 65_537

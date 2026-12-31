@@ -121,7 +121,10 @@ source of truth mirrors the corresponding actions in the
 `zeroclaw-labs/zeroclaw` workflows. Registry archives are generated and tested
 inside the immutable Python image named by `tools/ci/packager-image.txt`, with
 network access disabled and an explicit DEFLATE level. A golden archive digest
-detects changes in the complete serialization and compression path.
+detects changes in the complete serialization and compression path. For local
+validation, use `tools/ci/run-packager-python.sh` for the registry tests;
+directly using an unpinned Python/zlib can produce different archive bytes and
+fail the golden test.
 
 Plugin crates are independent workspaces with independent lockfiles. Component
 jobs therefore use an explicit shared Cargo target directory and manual cache
