@@ -100,6 +100,7 @@ KNOWN_PERMISSIONS = {
     "websocket_client",
     "state_read",
     "state_write",
+    "agent_dispatch",
 }
 KNOWN_SENDER_MATCH = {"exact", "case_insensitive", "handle", "email"}
 

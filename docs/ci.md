@@ -61,7 +61,8 @@ fmt
   base, allows only manifest-derived metadata refreshes, and checks generated
   metadata against canonical `manifest.toml` data. Registry-enabled packages must pair the
   `config_read` permission (including its legacy `env_read` spelling) with a
-  `[config_schema]` table. Released hosts support `state_read` and `state_write`.
+  `[config_schema]` table. Released hosts support `state_read`, `state_write`,
+  and `agent_dispatch`; dispatch also requires an operator target grant.
 - `wit-drift` fetches and cryptographically verifies the ZeroClaw Git object at
   the revision in `wit/UPSTREAM_REF`, then
   requires its `wit/v0` directory to be byte-identical to this repository's

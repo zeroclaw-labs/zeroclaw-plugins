@@ -404,6 +404,14 @@ class BuildRegistryTests(unittest.TestCase):
         self.assertNotEqual(unknown.returncode, 0)
         self.assertIn("unknown permissions value 'state_admin'", unknown.stderr)
 
+    def test_published_packages_can_request_agent_dispatch(self) -> None:
+        staged = self.root / "staged"
+        write_plugin(staged, permissions=("agent_dispatch",))
+        out = self.root / "out"
+        published = self.build(staged, out)
+        self.assertEqual(published.returncode, 0, published.stderr)
+        self.assertTrue((out / "bridge-0.1.0.zip").is_file())
+
     def test_new_version_is_appended_to_registry_history(self) -> None:
         staged = self.root / "staged"
         write_plugin(staged)

@@ -21,7 +21,7 @@ plugins/<name>/        # one component per directory, including source-only plug
   tests/               # host-run tests over the pure core (`cargo test`)
   manifest.toml        # name, version, wasm_path, capabilities, permissions
   README.md
-wit/v0/                # vendored ZeroClaw plugin WIT contract, as ZeroClaw v0.8.6 ships it (pinned by wit/UPSTREAM_REF)
+wit/v0/                # vendored ZeroClaw plugin WIT contract, as ZeroClaw v0.9.1 ships it (pinned by wit/UPSTREAM_REF)
 wit/next/              # an earlier pre-release snapshot, kept for source-only plugins (pinned by wit/NEXT_REF)
 wit/unstable/          # the pre-v0.8.6 draft tree; plugins built against it do not install on v0.8.6
 registry.json          # GENERATED index — published by CI, do not hand-edit
@@ -40,9 +40,10 @@ implement `channel-plugin`. The host enforces the permissions granted to each in
 deny-by-default: a plugin reaches only the hosts an operator grants its
 instance, for example with `--egress declared` when binding it.
 
-`wit/v0/` matches the contract shipped by ZeroClaw v0.8.6 and v0.9.0, including typed config through
+`wit/v0/` matches the contract shipped by ZeroClaw v0.9.1, including typed config through
 `config.get`, schema-designated secrets through `secrets.get`, the host
-`websocket` resource, sockets and durable `state`. Channel packages built
+`websocket` resource, sockets, durable `state`, and host-mediated agent dispatch.
+Channel packages built
 against an earlier `wit/v0` or `wit/unstable/`, and redact-text before 0.3.0,
 do not install on v0.8.6. Their published versions are withdrawn through
 [`registry-retirements.json`](./registry-retirements.json), and each such
@@ -131,9 +132,11 @@ and its layout is the required format:
    `version`, `wasm_path`, `capabilities`, and only permissions the host
    actually supports (`http_client`, `file_read`, `file_write`, `config_read`,
    `memory_read`, `memory_write`, `socket_client`, `websocket_client`,
-   `state_read`, `state_write`). Packages that request `config_read` must
-   declare their settings in a `[config_schema]` table. Declaring that table
-   requires the same permission.
+   `state_read`, `state_write`, `agent_dispatch`). `agent_dispatch` also
+   requires an operator `dispatch_agents` target grant and an unrestricted
+   principal. Packages that request `config_read` must declare their settings
+   in a `[config_schema]` table. Declaring that table requires the same
+   permission.
 5. Build it:
    ```bash
    rustup target add wasm32-wasip2
